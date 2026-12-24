@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(tavern C)
+add_library(tavern SHARED bridge.c qjs/quickjs.c qjs/libregexp.c qjs/libunicode.c qjs/dtoa.c)
+target_compile_definitions(tavern PRIVATE _GNU_SOURCE)
+target_compile_options(tavern PRIVATE -O2 -fvisibility=hidden)
+target_link_options(tavern PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(tavern m)

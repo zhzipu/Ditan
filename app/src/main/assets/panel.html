@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<title>预设设置</title>
+<style>
+html,body{margin:0;height:100%;min-height:100%;background:#f6f8f5;color:#16362f;font:15px/1.6 system-ui,sans-serif}
+#tavern-reopen{position:fixed;left:50%;top:44%;transform:translate(-50%,-50%);border:none;border-radius:14px;background:#14685b;color:white;padding:12px 18px;font:inherit}
+</style>
+</head>
+<body>
+<script>
+(()=>{
+'use strict';
+window.addEventListener('message',function start(event){
+ if(!event.ports.length || typeof event.data!=='string')return;
+ window.removeEventListener('message',start);
+ const port=event.ports[0];
+ const send=port.postMessage.bind(port);
+ send('starting');
+ let preset,vars,script;
+ try{({preset,vars,script}=JSON.parse(event.data))}catch{send('scriptError');return}
+ let flush,ready=false,stopped=false,hadError=false;
+ const error=()=>{hadError=true};
+ addEventListener('error',error);
+ addEventListener('unhandledrejection',error);
+ const stringify=JSON.stringify.bind(JSON);
+ const clone=x=>JSON.parse(stringify(x));
+ const sync=()=>{
+    if(stopped)return;
+    if(flush)return;
+    send('editing');
+    flush=setTimeout(()=>{
+      flush=null;
+      try{send('draft:'+stringify({preset,vars}))}catch{send('saveError')}
+    },60)
+ };
+ const scope=o=>typeof o==='string'?o:o?.type||'preset';
+ const getVariables=o=>clone(vars[scope(o)]||{});
+ function replaceVariables(v,o){vars[scope(o)]=clone(v);sync();return clone(v)}
+ const getPreset=()=>clone(preset);
+ function replacePreset(name,p){
+   const next=clone(typeof name==='object'?name:p);
+   const prev=new Map(preset.prompts.map(r=>[r.identifier,r.enabled]));
+   const order=new Map(next.prompt_order[0].order.map(e=>[e.identifier,e]));
+   for(const r of next.prompts){
+     const e=order.get(r.identifier);
+     if(e && r.enabled!==prev.get(r.identifier))e.enabled=!!r.enabled;
+     if(e)r.enabled=e.enabled!==false;
+   }
+   preset=next;sync();return getPreset()
+ }
+ const listeners={};
+ const api={getPreset,replacePreset,getLoadedPresetName:()=>preset.name,getPresetNames:()=>[preset.name],
+    updatePresetWith:async(name,fn)=>{const copy=getPreset();return replacePreset('in_use',(await (typeof name==='function'?name:fn)(copy))||copy)},
+    getVariables,replaceVariables,insertOrAssignVariables:(v,o)=>replaceVariables({...getVariables(o),...v},o),
+    updateVariablesWith:async(fn,o)=>{const v=getVariables(o);return replaceVariables(await fn(v)||v,o)},
+    eventOn:(k,f)=>(listeners[k]??=[]).push(f),eventRemoveListener:()=>{},saveSettingsDebounced:sync,saveSettings:sync};
+ Object.assign(window,api,{TavernHelper:api,SillyTavern:{getContext:()=>({chat:[],saveSettingsDebounced:sync})}});
+ const cache=new Map(Object.entries(vars._storage||{}));
+ function saveCache(){vars._storage=Object.fromEntries(cache);sync()}
+ try{Object.defineProperty(window,'localStorage',{value:{
+   get length(){return cache.size},key:i=>Array.from(cache.keys())[i]??null,
+   getItem:k=>cache.get(String(k))??null,
+   setItem:(k,v)=>{if(cache.get(String(k))!==String(v)){cache.set(String(k),String(v));saveCache()}},
+   removeItem:k=>{if(cache.delete(String(k)))saveCache()},clear:()=>{cache.clear();saveCache()}
+ }})}catch{}
+
+ function visible(el){
+    if(!el || !el.isConnected)return false;
+    const r=el.getBoundingClientRect(),style=getComputedStyle(el);
+    return r.width>1 && r.height>1 && r.right>0 && r.bottom>0 &&
+      r.left<innerWidth && r.top<innerHeight && style.visibility!=='hidden' &&
+      style.display!=='none' && Number(style.opacity)>0;
+ }
+ function expand(orb){
+    if(!orb || orb.classList.contains('pv2-open'))return;
+    const b=orb.getBoundingClientRect();
+    for(const type of ['pointerdown','pointerup']){
+      orb.dispatchEvent(new PointerEvent(type,{pointerId:1,pointerType:'touch',isPrimary:true,
+        bubbles:true,clientX:b.x+b.width/2,clientY:b.y+b.height/2,button:0}));
+    }
+ }
+ // Some Android WebViews report a valid visualViewport but resolve vh and dvh to zero.
+ function fitViewport(){
+    const panel=document.querySelector('.pv3-panel');
+    if(!panel)return;
+    const height=Math.round(window.visualViewport?.height || innerHeight);
+    if(height<=0)return;
+    const root=panel.parentElement;
+    if(root && root!==document.body && (root.offsetHeight<2 || root.dataset.tavernFit==='1')){
+       root.dataset.tavernFit='1';
+       root.style.setProperty('height',height+'px','important');
+    }
+    if(parseFloat(getComputedStyle(panel).maxHeight)===0 || panel.dataset.tavernFit==='1'){
+       panel.dataset.tavernFit='1';
+       panel.style.setProperty('max-height',Math.max(1,height-16)+'px','important');
+    }
+ }
+ window.addEventListener('resize',fitViewport);
+ window.visualViewport?.addEventListener('resize',fitViewport);
+ function watch(){
+    const began=Date.now();
+    let nextClick=0;
+    const check=()=>{
+      const orb=document.querySelector('.pv2-orb');
+      const panel=document.querySelector('.pv3-panel');
+      if(orb && panel){
+        fitViewport();
+        if(visible(panel) && panel.clientHeight>=48 && panel.classList.contains('pv3-open')){
+          const again=document.createElement('button');
+          again.id='tavern-reopen';
+          again.textContent='展开面板';
+          again.hidden=true;
+          again.onclick=()=>expand(orb);
+          document.body.prepend(again);
+          new MutationObserver(()=>{again.hidden=panel.classList.contains('pv3-open')})
+            .observe(panel,{attributes:true,attributeFilter:['class']});
+          ready=true;
+        }else if(Date.now()>=nextClick && innerWidth>0 && innerHeight>0){
+          nextClick=Date.now()+650;
+          expand(orb);
+        }
+      }else{
+        ready=Array.from(document.body.children).some(el=>
+          !['SCRIPT','STYLE','LINK','META'].includes(el.tagName) && visible(el) &&
+          (el.innerText?.trim() || el.matches('input,select,button,textarea,canvas,img,svg') ||
+           Array.from(el.querySelectorAll('input,button,select,textarea,canvas,img,svg')).some(visible)));
+      }
+      if(ready){send('visible');return}
+      if(Date.now()-began>=6500){
+        stopped=true;send(hadError?'scriptError':'empty');return;
+      }
+      setTimeout(check,100)
+    };
+    setTimeout(check,70)
+ }
+ try{
+    if(script.html){
+       const doc=new DOMParser().parseFromString(script.html,'text/html');
+       const nodes=[...doc.head.children,...doc.body.childNodes];
+       for(const node of nodes){
+          if(node.nodeType===3 && node.textContent.trim()){
+             const text=document.createElement('span');text.textContent=node.textContent;document.body.append(text);
+          }else document.body.append(node);
+       }
+       for(const old of [...document.scripts]){
+          if(old.src || old===bootstrap || old.type==='application/json')continue;
+          const tag=document.createElement('script');tag.textContent=old.textContent;old.replaceWith(tag);
+       }
+    }else{
+       const tag=document.createElement('script');tag.textContent=script.code;document.body.append(tag);
+    }
+    watch()
+ }catch{send('scriptError')}
+});
+const bootstrap=document.currentScript;
+})();
+</script>
+</body>
+</html>

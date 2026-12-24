@@ -1,0 +1,318 @@
+package dev.tavern.nativechat
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.*
+
+@Composable fun Note(text:String) {
+    Text(text,color=Muted,fontSize=13.sp,lineHeight=20.sp)
+}
+
+@Composable fun Field(label:String,value:String,lines:Int=1,secret:Boolean=false,change:(String)->Unit) {
+    OutlinedTextField(value,change,modifier=Modifier.fillMaxWidth(),label={Text(label)},
+        singleLine=lines==1,minLines=lines,maxLines=if(lines==1) 1 else 12,
+        shape=androidx.compose.foundation.shape.RoundedCornerShape(13.dp),
+        keyboardOptions=if(secret) androidx.compose.foundation.text.KeyboardOptions(keyboardType=KeyboardType.Password)
+            else androidx.compose.foundation.text.KeyboardOptions.Default,
+        visualTransformation=if(secret) PasswordVisualTransformation() else VisualTransformation.None)
+}
+
+@Composable fun Form(vm:Tavern,title:String,save:()->Unit,body:@Composable ColumnScope.()->Unit) {
+    Column {
+        Heading(vm,title) { TextButton(save,enabled=!vm.busy) { Text("保存") } }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp,10.dp,20.dp,32.dp),verticalArrangement=Arrangement.spacedBy(14.dp),content=body)
+    }
+}
+
+@Composable fun Toggle(label:String,on:Boolean,enabled:Boolean=true,change:(Boolean)->Unit) {
+    Row(verticalAlignment=Alignment.CenterVertically) {
+        Text(label,Modifier.weight(1f),fontWeight=FontWeight.Medium)
+        Switch(on,change,enabled=enabled)
+    }
+}
+
+@Composable fun ModePicker(label:String,value:String,options:Map<String,String>,enabled:Boolean=true,select:(String)->Unit) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().clickable(enabled=enabled) { open=true }.padding(vertical=7.dp),
+        verticalAlignment=Alignment.CenterVertically) {
+        Text(label,fontSize=15.sp,fontWeight=FontWeight.Medium)
+        Spacer(Modifier.width(12.dp))
+        Text(options[value].orEmpty(),Modifier.weight(1f),color=Pine,fontSize=14.sp,
+            textAlign=androidx.compose.ui.text.style.TextAlign.End)
+        Icon(I.ArrowDropDown,null,tint=Pine)
+    }
+    if(open) AlertDialog(onDismissRequest={open=false},title={Text(label)},text={
+        LazyColumn {
+            items(options.keys.toList()) { id ->
+                Row(Modifier.fillMaxWidth().clickable { open=false;select(id) }.padding(vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    RadioButton(selected=id==value,onClick=null)
+                    Spacer(Modifier.width(12.dp))
+                    Text(options.getValue(id),fontSize=15.sp)
+                }
+            }
+            if(options.containsKey("strict_tools")) item {
+                Note("半严格会把中途的系统消息转为用户消息。严格还会在需要时补一条用户开场。保留工具仅保留消息中的工具字段。")
+            }
+        }
+    },confirmButton={TextButton({open=false}){Text("取消")}})
+}
+
+@Composable fun Settings(vm:Tavern) {
+    val cfg = vm.settings
+    var api by remember { mutableStateOf(CompletionApi.from(cfg)) }
+    var post by remember { mutableStateOf(PromptProcessing.mode(cfg)) }
+    var user by remember { mutableStateOf(cfg.str("user")) }
+    var url by remember { mutableStateOf(cfg.str("url")) }
+    var model by remember { mutableStateOf(cfg.str("model")) }
+    var secret by remember { mutableStateOf("") }
+    var clear by remember { mutableStateOf(false) }
+    var system by remember { mutableStateOf(cfg.str("system")) }
+    var temp by remember { mutableStateOf(cfg.optDouble("temperature",0.8).toString()) }
+    var limit by remember { mutableStateOf(cfg.optInt("limit",40).toString()) }
+    var depth by remember { mutableStateOf(cfg.optInt("scanDepth",4).toString()) }
+    var stream by remember { mutableStateOf(cfg.optBoolean("stream",true)) }
+    var picker by remember { mutableStateOf(false) }
+    var keyword by remember { mutableStateOf("") }
+    var persona by remember { mutableStateOf(cfg.str("persona")) }
+    var tokens by remember { mutableStateOf(cfg.str("max_tokens")) }
+    var probability by remember { mutableStateOf(cfg.str("top_p")) }
+    var recursive by remember { mutableStateOf(cfg.optBoolean("recursive")) }
+    var advanced by remember { mutableStateOf(false) }
+    Form(vm,"模型与对话",{
+        val t=temp.toDoubleOrNull()
+        val n=limit.toIntOrNull()
+        val d=depth.toIntOrNull()
+        if(tokens.isNotBlank() && (tokens.toIntOrNull() ?: 0)<=0) vm.notice="回复长度需为正整数"
+        else if(probability.isNotBlank() && (probability.toDoubleOrNull() ?: -1.0) !in 0.0..1.0) vm.notice="Top P 需在 0 到 1 之间"
+        else if (t==null || t !in 0.0..2.0 || n==null || n !in 1..500 || d==null || d !in 0..1000)
+            vm.notice="温度范围为 0–2，消息数范围为 1–500"
+        else vm.saveSettings(JSONObject().put("api",api.id).put(PromptProcessing.key,post)
+            .put("url",url.trim()).put("user",user.trim()).put("model",model.trim())
+            .put("persona",persona).put("max_tokens",tokens.toIntOrNull()).put("recursive",recursive)
+            .put("top_p",probability.toDoubleOrNull()).put("temperature",t).put("limit",n).put("scanDepth",d).put("stream",stream).put("system",system),secret,clear)
+    }) {
+        val saved=cfg.str("secret").isNotBlank() && url.trim()==cfg.str("url")
+        fun reset() { vm.networkStatus="";vm.fetched=emptyList();picker=false }
+        Section("OpenAI 兼容接口") {
+            ModePicker("API",api.id,CompletionApi.entries.associate { it.id to it.label },!vm.busy) { id ->
+                api=CompletionApi.entries.first { it.id==id }
+                reset()
+            }
+            HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
+            ModePicker("提示词后处理",post,PromptProcessing.labels) { post=it }
+            val preset=Presets.active(cfg)
+            if(preset!=null && !preset.isNull(PromptProcessing.key)) {
+                val overrideLabel=PromptProcessing.labels[PromptProcessing.mode(preset)]
+                Note("当前预设优先使用「"+overrideLabel+"」。在预设的「参数」中选「跟随模型设置」可使用这里的选择。")
+            }
+            Field("HTTPS 地址",url){url=it;reset()}
+            val path=remember(url,api){runCatching{Model.endpoint(url,api).encodedPath}.getOrNull()}
+            Note(if(path==null)"可填写 HTTPS 基础地址或完整补全地址" else "请求路径  "+path)
+            Field(if(saved) "API 密钥 · 已加密保存" else "API 密钥",secret,secret=true){secret=it;clear=false;reset()}
+            if(saved) Toggle("移除已存密钥",clear){clear=it;if(it)secret="";reset()}
+            if(!saved && cfg.str("secret").isNotEmpty()) Note("地址已更改，需重新输入密钥。")
+            Field("模型 ID",model){model=it;vm.networkStatus=""}
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                OutlinedButton({
+                    if(vm.fetched.isEmpty()) vm.inspectModel(url,model,secret,clear,true,api)
+                    picker=true
+                },Modifier.weight(1f),enabled=!vm.busy){Text(if(vm.fetched.isEmpty())"获取模型" else "选择模型")}
+                FilledTonalButton({vm.inspectModel(url,model,secret,clear,false,api)},Modifier.weight(1f),
+                    enabled=!vm.busy && model.isNotBlank()){Text("测试连接")}
+            }
+            if(vm.busy) TextButton({vm.stop()}){Text("取消请求")}
+            else if(vm.networkStatus.isNotBlank()) Text(vm.networkStatus,color=Pine,fontSize=14.sp)
+            Note("测试会向当前模型发送一条简短请求，可能产生费用。")
+        }
+        Section("用户设定") {
+            Field("你的称呼",user){user=it}
+            Field("你的人设",persona,2){persona=it}
+        }
+        TextButton(onClick={advanced=!advanced}){ Text(if(advanced)"收起高级设置" else "高级设置") }
+        if(advanced) {
+            Toggle("流式显示回复",stream){stream=it}
+            Field("系统提示词",system,3){system=it}
+            Field("温度 · 0 到 2",temp){temp=it}
+            Field(if(api==CompletionApi.TEXT)"回复上限 · tokens，留空默认 512" else "回复上限 · tokens，留空跟随服务",tokens){tokens=it}
+            Field("Top P · 可留空",probability){probability=it}
+            Toggle("递归匹配世界书",recursive){recursive=it}
+            Field("发送最近几条消息",limit){limit=it}
+            Field("世界书默认扫描消息数",depth){depth=it}
+        }
+    }
+    if(picker && vm.fetched.isNotEmpty()) {
+        AlertDialog(onDismissRequest={picker=false},title={Text("选择模型")},text={
+            Column {
+                SearchField(keyword,"搜索模型"){keyword=it}
+                LazyColumn(Modifier.heightIn(max=360.dp)) {
+                    items(vm.fetched.filter {it.contains(keyword,true)}) { id ->
+                        Text(id,Modifier.fillMaxWidth().clickable {model=id;picker=false;keyword="";vm.networkStatus=""}.padding(12.dp))
+                    }
+                }
+            }
+        },confirmButton={TextButton({vm.inspectModel(url,model,secret,clear,true,api)}){Text("刷新")}},
+            dismissButton={TextButton({picker=false}){Text("关闭")}})
+    }
+}
+
+@Composable fun Section(title:String,content:@Composable ColumnScope.()->Unit) {
+    Surface(color=Panel,shape=Rounded,modifier=Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(17.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            Text(title,fontWeight=FontWeight.SemiBold,fontSize=16.sp,color=Pine)
+            content()
+        }
+    }
+}
+
+@Composable fun Confirm(title:String,desc:String,dismiss:()->Unit,go:()->Unit) {
+    AlertDialog(onDismissRequest=dismiss,title={Text(title)},text={Text(desc)},confirmButton={
+        TextButton(onClick={dismiss();go()}){Text("确认",color=MaterialTheme.colorScheme.error)}
+    },dismissButton={TextButton(onClick=dismiss){Text("取消")}})
+}
+
+@Composable fun Profile(vm:Tavern) {
+    val fresh = vm.origin==Screen.Library
+    val data = remember { if(fresh) JSONObject() else vm.role.profile().copyJson() }
+    var remove by remember { mutableStateOf(false) }
+    Form(vm,if(fresh)"新建角色" else "角色设定",{
+        if (data.str("name").isBlank()) vm.notice="请填写角色名称"
+        else if(fresh) vm.add(data)
+        else vm.editRole(Screen.Chat) { it.put("profile",data) }
+    }) {
+        val pick=LocalPickFile.current
+        val save=LocalSaveFile.current
+        if(!fresh) Row(verticalAlignment=Alignment.CenterVertically) {
+            Portrait(vm,vm.role,64)
+            TextButton({pick("avatar")}){Text("更换头像")}
+            TextButton({save("role")}){Text("导出角色卡")}
+        }
+        Note("可使用 {{char}} 和 {{user}} 代表角色和你的称呼。开场白只应用于新对话。")
+        for ((k,label) in listOf("name" to "角色名称","description" to "角色描述","first_mes" to "开场白",
+            "personality" to "性格","scenario" to "场景","mes_example" to "对话示例","system_prompt" to "角色系统提示",
+            "post_history_instructions" to "历史记录后的指令")) {
+            var text by remember(k) { mutableStateOf(data.str(k)) }
+            data.put(k,text)
+            Field(label,text,if(k=="name") 1 else 3){text=it;data.put(k,it)}
+        }
+        var alternate by remember {mutableStateOf(data.optJSONArray("alternate_greetings")?.let { a->
+            (0 until a.length()).joinToString("\n---\n"){a.optString(it)}
+        }.orEmpty())}
+        Field("备用开场白 · 单独一行 --- 分隔",alternate,3){v->
+            alternate=v
+            data.put("alternate_greetings",JSONArray(v.split(Regex("(?m)^---$")).map(String::trim).filter { it.isNotEmpty() }))
+        }
+        if(!fresh) TextButton(onClick={remove=true}) {Text("删除角色和对话",color=MaterialTheme.colorScheme.error)}
+    }
+    if(remove) Confirm("删除角色？","该角色的所有聊天记录和插件配置都将删除。",{remove=false},vm::removeRole)
+}
+
+@Composable fun History(vm:Tavern) {
+    val rows=vm.role.list("chats")
+    val bodyOnly=remember(vm.settings){ReplyBody.enabled(Presets.active(vm.settings))}
+    val pick=LocalPickFile.current
+    var start by remember {mutableStateOf(false)}
+    var edit by remember {mutableIntStateOf(-1)}
+    var remove by remember {mutableIntStateOf(-1)}
+    if(start) NewChat(vm){start=false}
+    if(edit in rows.indices) {
+        val i=edit
+        EditText("重命名对话",rows[i].label(),"对话名称",{edit=-1}) {t->
+            vm.editRole {it.list("chats")[i].put("title",t.trim())}
+        }
+    }
+    if(remove in rows.indices) {
+        val i=remove
+        val user=vm.settings.str("user")
+        Confirm("删除这段对话？","删除后无法恢复。",{remove=-1}){
+            vm.editRole {c->
+                c.getJSONArray("chats").remove(i)
+                if(c.list("chats").isEmpty()) c.newChat(user)
+            }
+        }
+    }
+    Column {
+        Heading(vm,"历史对话",vm.role.name()) {
+            TextButton({pick("chat")},enabled=!vm.busy){Text("导入")}
+            TextButton({start=true},enabled=!vm.busy){Text("新对话")}
+        }
+        LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            itemsIndexed(rows) { index,c ->
+                Surface(onClick={
+                    vm.lastFailure=""
+                    vm.editRole(Screen.Chat){it.openChat(index)}
+                },enabled=!vm.busy,shape=Rounded,color=if(index==0) Mist else Panel) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                        Row(verticalAlignment=Alignment.CenterVertically) {
+                            Text(c.label(),Modifier.weight(1f),fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            Action(I.Edit,"重命名",!vm.busy){edit=index}
+                            Action(I.DeleteOutline,"删除对话",!vm.busy){remove=index}
+                        }
+                        val locale=androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
+                        val time=SimpleDateFormat("yyyy.MM.dd  HH:mm",locale).format(Date(c.getLong("time")))
+                        Note((if(index==0)"当前 · " else "")+time+" · "+c.list("messages").size+" 条")
+                        Spacer(Modifier.height(8.dp))
+                        Text(chatText(c.snippet(bodyOnly)),maxLines=2,overflow=TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable fun Preview(vm:Tavern) {
+    val active=vm.preview.optJSONArray("active")
+    val api=CompletionApi.from(vm.preview)
+    val rows=remember(vm.preview){vm.preview.list("prompt")}
+    val text=remember(vm.preview){if(api==CompletionApi.TEXT) CompletionApi.textPrompt(rows) else null}
+    Column {
+        Heading(vm,"提示词预览",if(vm.draft.isBlank()) "根据已保存的消息计算" else "含当前草稿，未运行发送事件脚本")
+        LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            item {
+                Text(api.label+" · 后处理「"+PromptProcessing.labels[PromptProcessing.mode(vm.preview)]+"」",color=Pine,fontWeight=FontWeight.Medium)
+                if(vm.preview.has("tokenCount")) {
+                    Note("预计 "+vm.preview.optInt("tokenCount")+" tokens · 已裁剪 "+vm.preview.optInt("trimmed")+" 条历史消息")
+                    if(vm.preview.optBoolean("overBudget")) Text("当前上下文不足，发送前需调整预设",color=MaterialTheme.colorScheme.error)
+                }
+                Text("命中的世界书",fontWeight=FontWeight.Bold)
+                if(vm.preview.optInt("worldTokens")>0 || vm.preview.optBoolean("worldOverflow"))
+                    Note("世界书用量 "+vm.preview.optInt("worldTokens")+" / "+vm.preview.optInt("worldBudget")+" tokens"+
+                        if(vm.preview.optBoolean("worldOverflow"))" · 预算不足，已跳过部分条目" else "")
+                Note(if(active==null || active.length()==0) "暂无" else (0 until active.length()).joinToString(" · "){active.optString(it)})
+            }
+            if(text!=null) item {
+                Surface(shape=Rounded,color=Panel) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text("发送文本",color=Pine,fontWeight=FontWeight.Bold)
+                        Spacer(Modifier.height(5.dp))
+                        SelectionContainer {Text(text,lineHeight=23.sp)}
+                    }
+                }
+            } else items(rows) { m ->
+                Surface(shape=Rounded,color=Panel) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(when(m.str("role")){"user"->"用户";"system"->"系统";else->"角色"},color=Pine,fontWeight=FontWeight.Bold)
+                        Spacer(Modifier.height(5.dp))
+                        SelectionContainer {Text(m.str("content"),lineHeight=23.sp)}
+                    }
+                }
+            }
+        }
+    }
+}
+
