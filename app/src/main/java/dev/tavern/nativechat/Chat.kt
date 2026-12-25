@@ -21,33 +21,26 @@ import androidx.compose.ui.unit.*
 import org.json.JSONObject
 import kotlinx.coroutines.launch
 
-@Composable fun Chat(vm:Tavern) {
+@Composable fun Chat(vm:Tavern, state:LazyListState=rememberLazyListState()) {
+    val appearance=LocalAppearance.current
     val c=vm.role
     val chat=c.current()
     val rows=remember(chat){chat.list("messages")}
     val shown=vm.output.optJSONArray("display")
     val bodyOnly=remember(vm.settings){ReplyBody.enabled(Presets.active(vm.settings))}
+    val cards=if(appearance.nativeCards) remember(c,vm.settings,rows) { vm.cardSession(rows) } else null
     val context=LocalContext.current
     val save=LocalSaveFile.current
     var menu by remember {mutableStateOf(false)}
     var tools by remember {mutableStateOf(false)}
     var selected by remember { mutableIntStateOf(-1) }
     var dialog by remember { mutableStateOf("") }
-    val state=rememberLazyListState()
     val scope=rememberCoroutineScope()
     val canSend=!vm.busy
     val streaming=vm.generating
-    val follow by remember { derivedStateOf { !state.canScrollForward } }
-    var paused by remember {mutableStateOf(false)}
-    LaunchedEffect(state.isScrollInProgress) {
-        if(!state.isScrollInProgress) paused=state.canScrollForward
-    }
+    val awayFromLatest by remember(state) { derivedStateOf { state.canScrollBackward } }
     LaunchedEffect(rows.size,streaming,chat.str("id")) {
-        paused=false
-        state.scrollToItem(rows.size+if(streaming)1 else 0)
-    }
-    LaunchedEffect(vm.partial) {
-        if(streaming && !paused && !state.isScrollInProgress) state.scrollToItem(rows.size+1)
+        state.scrollToItem(0)
     }
     fun copy(text:String) {
         val clipboard=context.getSystemService(android.content.ClipboardManager::class.java)
@@ -79,6 +72,7 @@ import kotlinx.coroutines.launch
                     MenuLine("对话补全预设",I.Tune){menu=false;vm.screen=Screen.Preset}
                     MenuLine("对话记忆",I.BookmarkBorder){menu=false;dialog="note"}
                     MenuLine("提示词预览",I.Visibility){menu=false;vm.showPreview()}
+                    MenuLine("主题外观",I.Palette){menu=false;dialog="theme"}
                     MenuLine("模型设置",I.Settings){menu=false;vm.openPage(Screen.Model)}
                     MenuLine("导出对话",I.FileDownload){menu=false;save("chat")}
                 }
@@ -86,8 +80,20 @@ import kotlinx.coroutines.launch
         }
         HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyColumn(Modifier.fillMaxSize(),state=state,contentPadding=PaddingValues(18.dp,20.dp),verticalArrangement=Arrangement.spacedBy(20.dp)) {
-                itemsIndexed(rows) { i,row ->
+            // Anchor the newest item to the composer during IME animation and text field growth.
+            // Keep short conversations top-aligned and all message actions in chronological order.
+            LazyColumn(Modifier.fillMaxSize(),state=state,reverseLayout=true,
+                contentPadding=PaddingValues(18.dp,20.dp),
+                verticalArrangement=Arrangement.spacedBy(20.dp,Alignment.Top)) {
+                if(streaming) item(key="streaming") {
+                    Column {
+                        Text(if(vm.generation==Generation.REGENERATE)"正在重新生成" else c.name(),color=Pine,fontSize=13.sp)
+                        MessageText(vm.partial.substringBeforeMarkup().ifBlank{if(bodyOnly)"正在生成正文…" else "…"})
+                    }
+                }
+                items(rows.size,key={rows.lastIndex-it}) { position ->
+                    val i=rows.lastIndex-position
+                    val row=rows[i]
                     val mine=row.str("role")=="user"
                     val last=i==rows.lastIndex
                     val value=text(i)
@@ -102,10 +108,15 @@ import kotlinx.coroutines.launch
                             TextButton({visible=!visible}){Text(if(visible)"收起推理" else "查看推理")}
                             if(visible) MessageText(row.str("reasoning"),color=Muted,fontSize=13.sp,lineHeight=20.sp)
                         }
-                        MessageText(value.ifBlank{"〔内容已隐藏〕"},modifier=
-                            Modifier.padding(top=if(mine)0.dp else 6.dp).then(if(mine)Modifier.fillMaxWidth(.88f).wrapContentWidth(Alignment.End).clip(Rounded).background(Mist) else Modifier.fillMaxWidth())
+                        val messageModifier=Modifier.padding(top=if(mine)0.dp else 6.dp).then(if(mine)Modifier.fillMaxWidth(.88f).wrapContentWidth(Alignment.End).clip(Rounded).background(Mist) else Modifier.fillMaxWidth())
                             .combinedClickable(enabled=canSend,onClick={},onLongClick={selected=i;dialog="options"})
-                            .then(if(mine)Modifier.padding(16.dp,11.dp) else Modifier))
+                            .then(if(mine)Modifier.padding(16.dp,11.dp) else Modifier)
+                        val fallback=value.ifBlank{"〔内容已隐藏〕"}
+                        if(!mine && cards!=null) {
+                            NativeCardMessage(cards,i,fallback,messageModifier,canSend) { choice ->
+                                vm.draft=if(vm.draft.isBlank()) choice else vm.draft+"\n"+choice
+                            }
+                        } else MessageText(fallback,messageModifier)
                         if(last && !mine && !streaming) {
                             val variants=row.list("versions")
                             val greetings=if(i==0)c.greetings(vm.settings.str("user")) else emptyList()
@@ -131,14 +142,9 @@ import kotlinx.coroutines.launch
                         }
                     }
                 }
-                if(streaming) item {
-                    Text(if(vm.generation==Generation.REGENERATE)"正在重新生成" else c.name(),color=Pine,fontSize=13.sp)
-                    MessageText(vm.partial.substringBeforeMarkup().ifBlank{if(bodyOnly)"正在生成正文…" else "…"})
-                }
-                item { Spacer(Modifier.height(1.dp)) }
             }
             if(rows.isEmpty() && !streaming) Text("发一条消息，开始对话",Modifier.align(Alignment.Center),color=Muted)
-            if(!follow && paused) FilledTonalIconButton({scope.launch {state.animateScrollToItem(rows.size+if(streaming)1 else 0)}},
+            if(awayFromLatest) FilledTonalIconButton({scope.launch {state.animateScrollToItem(0)}},
                 Modifier.align(Alignment.BottomEnd).padding(14.dp)) { Icon(I.ArrowDownward,"回到最新") }
         }
         if(canSend && (vm.lastFailure.isNotBlank() || rows.lastOrNull()?.str("role")=="user")) {
@@ -152,6 +158,13 @@ import kotlinx.coroutines.launch
             Box {
                 Action(if(tools) I.KeyboardArrowDown else I.KeyboardArrowUp,"工具",canSend){tools=true}
                 DropdownMenu(tools,{tools=false}) {
+                    DropdownMenuItem(
+                        text={Text("原生角色卡渲染（实验性）")},
+                        leadingIcon={Icon(I.FitScreen,null,tint=Pine)},
+                        trailingIcon={Switch(appearance.nativeCards,{appearance.enableNativeCards(it)})},
+                        onClick={tools=false;appearance.enableNativeCards(!appearance.nativeCards)}
+                    )
+                    HorizontalDivider()
                     MenuLine("预设设置",I.SettingsSuggest){tools=false;vm.openPanel()}
                     MenuLine("代写我的回复",I.EditNote){tools=false;vm.send(Generation.IMPERSONATE)}
                     MenuLine("切换模型",I.Cable){tools=false;vm.openPage(Screen.Model)}
@@ -176,6 +189,7 @@ import kotlinx.coroutines.launch
         }
     }
     val close={dialog=""}
+    if(dialog=="theme") AppearanceSheet(close)
     if(dialog=="new") NewChat(vm,close)
     if(dialog=="note") EditText("对话记忆",chat.str("note"),"此段内容会随每次请求发送",close) { value ->
         vm.editRole {it.current().put("note",value)}

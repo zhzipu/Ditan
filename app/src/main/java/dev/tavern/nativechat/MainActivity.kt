@@ -55,25 +55,17 @@ class MainActivity: ComponentActivity() {
     }
 }
 
-@Composable fun TavernTheme(content:@Composable ()->Unit) {
-    val scheme=if(isSystemInDarkTheme()) darkColorScheme(
-        primary=Color(0xff9fdac9),onPrimary=Color(0xff083a32),primaryContainer=Color(0xff204d44),
-        tertiary=Color(0xffe8bc8f),background=Color(0xff121a1a),onBackground=Color(0xffecefe9),
-        surface=Color(0xff1c2726),onSurface=Color(0xffecefe9),onSurfaceVariant=Color(0xffabbab7),
-        outline=Color(0xff71837e),outlineVariant=Color(0xff344543),surfaceContainer=Color(0xff1b2524),
-        surfaceContainerHigh=Color(0xff23302e),secondaryContainer=Color(0xff2b4540))
-    else lightColorScheme(
-        primary=Color(0xff14685b),onPrimary=Color.White,primaryContainer=Color(0xffdcefe7),
-        tertiary=Color(0xff995923),background=Color(0xfff7f8f5),onBackground=Color(0xff182925),
-        surface=Color.White,onSurface=Color(0xff182925),onSurfaceVariant=Color(0xff60716d),
-        outline=Color(0xffa9b9b4),outlineVariant=Color(0xffdfe6e2),surfaceContainer=Color(0xffeff3ef),
-        surfaceContainerHigh=Color.White,secondaryContainer=Color(0xffdcefe7))
-    MaterialTheme(colorScheme=scheme,content=content)
-}
-
 val LocalPickFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化文件选择器")}
 val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化导出")}
 @Composable fun Root(vm:Tavern) {
+    LaunchedEffect(vm){vm.updates.check(startup=true)}
+    val appearance=LocalAppearance.current
+    val openBackup=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){
+        if(it!=null)vm.inspectBackup(it)
+    }
+    val saveBackup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")){
+        if(it!=null)vm.exportBackup(it,appearance)
+    }
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(vm.notice) {
         if (vm.notice.isNotEmpty()) {
@@ -86,11 +78,18 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
         if (it != null) vm.importFile(it,kind)
     }
-    val pick:(String)->Unit = { kind=it; picker.launch(arrayOf(if(it=="avatar") "image/*" else "*/*")) }
+    val pick:(String)->Unit = {
+        if(it=="backup")openBackup.launch(arrayOf("*/*"))
+        else {kind=it; picker.launch(arrayOf(if(it=="avatar") "image/*" else "*/*"))}
+    }
     val saveDialog=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) {
         if(it!=null) vm.export(it)
     }
-    val save:(String)->Unit={ type ->
+    val save:(String)->Unit=save@{ type ->
+        if(type=="backup"){
+            saveBackup.launch("地摊备份-"+java.text.SimpleDateFormat("yyyyMMdd-HHmmss",java.util.Locale.ROOT).format(java.util.Date())+".zip")
+            return@save
+        }
         vm.exportKind=type
         val title=when(type) {
             "preset","prompts","bias","presetRules" -> Presets.active(vm.settings)!!.str("name")
@@ -107,7 +106,7 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
                 Screen.Library -> Library(vm,pick)
                 Screen.Chat -> Chat(vm)
                 Screen.Plugins -> Plugins(vm,pick)
-                Screen.Model -> Settings(vm)
+                Screen.Model -> key(vm.restoredVersion){Settings(vm)}
                 Screen.Profile -> Profile(vm)
                 Screen.History -> History(vm)
                 Screen.Preview -> Preview(vm)
@@ -115,6 +114,8 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
                 Screen.WebPanel -> PanelPage(vm)
             }
         } else if (!vm.busy) Text("无法打开本地记录，请保留应用数据并重新启动。",Modifier.padding(24.dp))
+        UpdateDialog(vm)
+        vm.pendingBackup?.let { BackupChoices(vm,it,vm::cancelRestore) }
         if (vm.busy && !vm.generating) LinearProgressIndicator(Modifier.fillMaxWidth())
         SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=if(vm.screen==Screen.Chat)86.dp else 0.dp))
     }

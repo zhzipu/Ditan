@@ -22,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,7 +35,8 @@ private const val PANEL_ORIGIN="https://appassets.androidplatform.net"
 internal const val PANEL_URL="$PANEL_ORIGIN/assets/panel.html"
 
 // The picker stays native. Each explicitly opened script gets a new offline WebView.
-internal class PanelClient(private val session:PanelSession,private val payload:String,private val report:(String)->Unit):WebViewClient() {
+internal class PanelClient(private val session:PanelSession,private val payload:String,
+    private val document:String=session.html,private val report:(String)->Unit):WebViewClient() {
     private var port:WebMessagePort?=null
     private var released=false
     private var failed=false
@@ -56,7 +58,7 @@ internal class PanelClient(private val session:PanelSession,private val payload:
         if(isDocument(request))return WebResourceResponse("text/html","UTF-8",200,"OK",
             mapOf("Cache-Control" to "no-store","X-Content-Type-Options" to "nosniff",
                 "Referrer-Policy" to "no-referrer","X-Frame-Options" to "DENY"),
-            session.html.byteInputStream())
+            document.byteInputStream())
         if(!request.isForMainFrame && request.url.scheme=="data" && request.url.toString().startsWith("data:image/"))return null
         return WebResourceResponse("text/plain","UTF-8",403,"Blocked",emptyMap(),ByteArrayInputStream(byteArrayOf()))
     }
@@ -237,10 +239,12 @@ private fun switches(p:JSONObject):List<PanelSwitch>{
                 }
             }else{
                 if(content!=null){
-                    val client=remember{PanelClient(session,content){state=it}}
+                    val colors=MaterialTheme.colorScheme
+                    val dark=LocalDark.current
+                    val client=remember{PanelClient(session,content,panelDocument(session.html,colors,dark)){state=it}}
                     AndroidView(
                         modifier=Modifier.fillMaxSize(),
-                        factory={context->createPanelWebView(context,client)},
+                        factory={context->createPanelWebView(context,client).apply{setBackgroundColor(colors.background.toArgb())}},
                         onRelease={view->client.release();view.destroy()}
                     )
                 }

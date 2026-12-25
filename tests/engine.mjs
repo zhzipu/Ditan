@@ -35,6 +35,24 @@ test('separate regex passes and captured groups',async()=>{
     assert.equal(r.messages[0].content,'<旁白>灯台</旁白>');
     assert.equal(r.prompt[1].content,'<旁白>海边</旁白>');
 });
+test('card rendering is display-only and keeps normal history, regex depth and hidden thinking', async()=>{
+    const x=sample();
+    x.chat.messages=[{role:'assistant',content:'[7]'}];
+    x.chat.vars={label:'进度'};
+    x.rules=[
+        {findRegex:'/\\[(\\d+)\\]/g',replaceString:'<html><b>{{getvar::label}} $1/{{lastmessageid}}</b></html>',markdownOnly:true,maxDepth:1},
+        {findRegex:'7',replaceString:'prompt',promptOnly:true},
+        {findRegex:'7',replaceString:'wrong',markdownOnly:true,placement:[1]},
+        {findRegex:'/<think>.*?<\\/think>/g',scriptName:'思考',replaceString:'<html>{{match}}</html>',markdownOnly:true}
+    ];
+    const before=await run(x);
+    const card={...x,event:'CARD_DISPLAY',text:'<think>hidden</think>[7]',lastIndex:12,depth:1};
+    assert.equal((await run(card)).result,'<html><b>进度 7/12</b></html>');
+    assert.equal((await run({...card,depth:2})).result,'[7]');
+    assert.deepEqual(before,await run(x));
+    assert.equal(before.messages[0].content,'[7]');
+    assert.deepEqual(before.display,['[7]']);
+});
 test('native button and persisted variables',async()=>{
     const x=sample();
     Object.assign(x,{event:'manual',index:0,button:'签到'});

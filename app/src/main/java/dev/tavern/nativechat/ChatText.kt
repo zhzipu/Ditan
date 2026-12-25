@@ -1,6 +1,5 @@
 package dev.tavern.nativechat
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -20,7 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-internal fun chatText(source: String, accent: Color = Pine, dark: Boolean = isSystemInDarkTheme()): AnnotatedString {
+internal fun chatText(source: String, accent: Color = Pine, dark: Boolean = LocalDark.current): AnnotatedString {
     return remember(source, accent, dark) { formatChatText(source, accent, dark) }
 }
 
@@ -60,7 +59,7 @@ private val literalPattern = Regex("""(`{3}|~{3})([\s\S]*?)\1|(`{1,2})([^`\n]+?)
 
 internal fun formatChatText(source: String, accent: Color, dark: Boolean = false): AnnotatedString = buildAnnotatedString {
     val emphasis = if (dark) Color(0xffbdc7c5) else Color(0xff536460)
-    val underline = if (dark) Color(0xffbce7cf) else Color(0xff226447)
+    val underline = accent
     val dialogue = SpanStyle(color = accent)
     val code = SpanStyle(color = Color(0xffeef5f3), background = Color(0xff263432), fontFamily = FontFamily.Monospace)
     val quoteOpen = IntArray(leftQuotes.length) { -1 }

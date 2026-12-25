@@ -9,6 +9,7 @@ async function runTavern(input) {
     const macro = text => String(text ?? '')
         .replace(/{{(user|char|persona|description|personality|scenario|lastmessageid|lastmessage|lastusermessage|lastcharmessage|getvar::[^}]+)}}/gi, (_, k) => {
             const key = k.toLowerCase();
+            if (key==='lastmessageid' && event==='CARD_DISPLAY') return input.lastIndex;
             if (key.startsWith('getvar::')) return vars[k.slice(8)] ?? '';
             if (key==='lastusermessage' || key==='lastcharmessage') {
                 const role=key==='lastusermessage'?'user':'assistant';
@@ -59,14 +60,14 @@ async function runTavern(input) {
         if (!input.rulesOn) return text;
         for (const r of input.rules) {
             if (r.disabled || !r.findRegex || !(r.placement ?? [2]).includes(placement)) continue;
-            if (mode === 'display' ? !r.markdownOnly : mode === 'prompt' ? !r.promptOnly : r.markdownOnly || r.promptOnly) continue;
+            if (mode === 'display' || mode === 'card' ? !r.markdownOnly : mode === 'prompt' ? !r.promptOnly : r.markdownOnly || r.promptOnly) continue;
             if (r.minDepth >= 0 && depth < r.minDepth || r.maxDepth != null && r.maxDepth >= 0 && depth > r.maxDepth) continue;
             try {
                 let replacement=String(r.replaceString ?? '');
-                if(mode==='display' && /<(?:script|html|style|iframe)\b|\x60\x60\x60html/i.test(replacement)){
+                if((mode==='display' || mode==='card') && /<(?:script|html|style|iframe)\b|\x60\x60\x60html/i.test(replacement)){
                     // Folded reasoning has no visual equivalent in a plain text bubble.
                     if(placement===2 && /think/i.test(r.findRegex) && /cot|思考|推理/i.test(r.scriptName||''))replacement='';
-                    else continue;
+                    else if (mode==='display') continue;
                 }
                 const source=r.substituteRegex ? macro(r.findRegex) : r.findRegex;
                 if(!patterns.has(source))patterns.set(source,pattern(source));
@@ -86,6 +87,11 @@ async function runTavern(input) {
         return text;
     }
     if(event==='REGEX_TEST') return JSON.stringify({result:applyRegex(input.button,2,'write',0),notice:[...warnings].join('\n')});
+    if(event==='CARD_DISPLAY') {
+        const result=applyRegex(input.text,2,'card',input.depth);
+        if(warnings.size || result.length>131072) return JSON.stringify({});
+        return JSON.stringify({result:macro(result)});
+    }
     const placement = row => row.role === 'user' ? 1 : 2;
     if (event === 'MESSAGE_SENT' || event === 'MESSAGE_RECEIVED') {
         const row = messages.at(-1);

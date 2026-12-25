@@ -75,6 +75,10 @@ import java.util.*
 
 @Composable fun Settings(vm:Tavern) {
     val cfg = vm.settings
+    var appearance by remember { mutableStateOf(false) }
+    var backup by remember { mutableStateOf(false) }
+    if (appearance) AppearanceSheet { appearance=false }
+    if (backup) BackupChoices(vm,null) { backup=false }
     var api by remember { mutableStateOf(CompletionApi.from(cfg)) }
     var post by remember { mutableStateOf(PromptProcessing.mode(cfg)) }
     var user by remember { mutableStateOf(cfg.str("user")) }
@@ -94,7 +98,7 @@ import java.util.*
     var probability by remember { mutableStateOf(cfg.str("top_p")) }
     var recursive by remember { mutableStateOf(cfg.optBoolean("recursive")) }
     var advanced by remember { mutableStateOf(false) }
-    Form(vm,"模型与对话",{
+    Form(vm,"设置",{
         val t=temp.toDoubleOrNull()
         val n=limit.toIntOrNull()
         val d=depth.toIntOrNull()
@@ -109,6 +113,7 @@ import java.util.*
     }) {
         val saved=cfg.str("secret").isNotBlank() && url.trim()==cfg.str("url")
         fun reset() { vm.networkStatus="";vm.fetched=emptyList();picker=false }
+        GeneralSettings(vm,{appearance=true},{backup=true})
         Section("OpenAI 兼容接口") {
             ModePicker("API",api.id,CompletionApi.entries.associate { it.id to it.label },!vm.busy) { id ->
                 api=CompletionApi.entries.first { it.id==id }

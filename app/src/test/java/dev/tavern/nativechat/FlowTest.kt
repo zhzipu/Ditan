@@ -8,6 +8,21 @@ import android.graphics.Canvas
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.*
+import androidx.core.view.descendants
+import androidx.compose.ui.unit.dp
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -21,6 +36,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @RunWith(RobolectricTestRunner::class)
@@ -35,6 +55,100 @@ class FlowTest {
         check(proc.waitFor()==0)
         return data
     }
+    @Test @Config(sdk=[35],qualifiers="zh-rCN-w390dp-h860dp-xhdpi")
+    fun conversationTracksKeyboardAndComposerHeight() {
+        val ctl=Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val act=ctl.get()
+        val main=shadowOf(Looper.getMainLooper())
+        val engine=Engine(act.assets.open("engine.js").bufferedReader().use{it.readText()},::runNode)
+        val vm=Tavern(act.application,engine,OkHttpClient())
+        val keyboard=mutableIntStateOf(0)
+        val state=LazyListState()
+        fun settle(){
+            Snapshot.sendApplyNotifications()
+            repeat(400) {
+                main.idleFor(20,TimeUnit.MILLISECONDS)
+                if(!vm.busy){ main.idleFor(450,TimeUnit.MILLISECONDS); return }
+                Thread.sleep(15)
+            }
+            fail("Chat did not settle")
+        }
+        fun saveFrame(name:String){
+            val view=act.window.decorView
+            val image=Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(image))
+            val file=File("build/reports/screens/keyboard-$name.png")
+            file.parentFile!!.mkdirs()
+            file.outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
+            image.recycle()
+        }
+        fun checkLatest() {
+            val info=state.layoutInfo
+            assertTrue(info.visibleItemsInfo.isNotEmpty())
+            assertFalse("Latest message clipped with keyboard at " + keyboard.intValue + " dp",state.canScrollBackward)
+            assertEquals(if(vm.generating) "streaming" else 14,info.visibleItemsInfo.first().key)
+        }
+        try {
+            settle()
+            vm.editRole { role ->
+                val rows=role.current().rows()
+                for(i in 1..14) rows.put(JSONObject().put("role",if(i%2==1)"user" else "assistant")
+                    .put("content","第 ${i} 条：灯塔亮起来了。"))
+            }
+            settle()
+            act.setContent {
+                TavernTheme {
+                    // Simulate the space taken by the IME outside Chat, as in Root.
+                    CompositionLocalProvider(LocalSaveFile provides { _:String -> }) {
+                        Box(Modifier.fillMaxSize().padding(bottom=keyboard.intValue.dp)) { Chat(vm,state) }
+                    }
+                }
+            }
+            settle()
+            checkLatest()
+            val full=state.layoutInfo.viewportSize.height
+            saveFrame("closed")
+            for(height in listOf(48,136,224,316)){
+                keyboard.intValue=height
+                settle()
+                assertTrue(state.layoutInfo.viewportSize.height<full)
+                checkLatest()
+            }
+            val beforeDraft=state.layoutInfo.viewportSize.height
+            saveFrame("open")
+            vm.draft="第一行\n第二行\n第三行\n第四行"
+            settle()
+            saveFrame("multiline")
+            assertTrue("Height after draft: ${state.layoutInfo.viewportSize.height}, before: $beforeDraft",state.layoutInfo.viewportSize.height<beforeDraft)
+            checkLatest()
+            vm.generating=true
+            vm.partial="风拂过海面。\n".repeat(30)
+            settle()
+            checkLatest()
+            vm.partial+="最后一行"
+            settle()
+            checkLatest()
+            keyboard.intValue=0
+            settle()
+            checkLatest()
+            vm.generating=false
+            vm.draft=""
+            settle()
+            runBlocking { state.scrollToItem(6) }
+            settle()
+            val history=state.firstVisibleItemIndex
+            val offset=state.firstVisibleItemScrollOffset
+            assertTrue(history>0)
+            keyboard.intValue=310
+            settle()
+            assertEquals(history,state.firstVisibleItemIndex)
+            assertEquals(offset,state.firstVisibleItemScrollOffset)
+            runBlocking { state.scrollToItem(0) }
+            settle()
+            checkLatest()
+        } finally { ctl.pause().stop().destroy() }
+    }
+
     @Test fun panelNavigationServesBundledDocument() {
         val ctl=Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity=ctl.get()
@@ -121,6 +235,100 @@ class FlowTest {
         ctl.pause().stop().destroy()
     }
 
+    @Test fun nativeCardsToggleInCurrentChat() {
+        val ctl=Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val act=ctl.get()
+        val main=shadowOf(Looper.getMainLooper())
+        val engine=Engine(act.assets.open("engine.js").bufferedReader().use{it.readText()},::runNode)
+        val vm=Tavern(act.application,engine,OkHttpClient())
+        val state=LazyListState()
+        lateinit var prefs:Appearance
+        // Robolectric resets Choreographer between activities. Drive this composition
+        // through the current main looper while the worker parses the visible row.
+        val clock=object:MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame:(Long)->R):R {
+                delay(16)
+                return onFrame(android.os.SystemClock.elapsedRealtimeNanos())
+            }
+        }
+        val ui=Dispatchers.Main.immediate+clock
+        val recomposer=Recomposer(ui)
+        val runner=CoroutineScope(ui).launch { recomposer.runRecomposeAndApplyChanges() }
+        fun await(done:()->Boolean) {
+            repeat(350) {
+                Snapshot.sendApplyNotifications()
+                main.idleFor(40,TimeUnit.MILLISECONDS)
+                if(done())return
+                Thread.sleep(12)
+            }
+            fail("Native card did not settle: "+vm.notice)
+        }
+        try {
+            await{!vm.busy && vm.ready}
+            val raw="潮水退去，礁石间露出一枚铜钥匙。\n[背包]"+
+                "<TTL><时间天气>周六  14:42 · 晴</时间天气><地点>汐海镇 · 旧灯塔</地点>"+
+                "<好感度>62</好感度><好感度阶段>三</好感度阶段><心情>期待</心情><钱>￥12,480</钱>"+
+                "<附近的人>守塔人</附近的人><年龄>24</年龄></TTL><button>去灯塔看看</button>"
+            vm.editRole { role->
+                role.current().editMessage(0,raw)
+                role.getJSONArray("rules").put(JSONObject().put("findRegex","/\\[背包\\]/g")
+                    .put("markdownOnly",true).put("replaceString","<html><details><summary>随身物品 · 2</summary>钥匙、手电筒</details></html>"))
+            }
+            await{!vm.busy}
+            val original=vm.output.toString()
+            assertTrue(vm.cardSession(vm.role.current().list("messages")).load(0)!!.any{it is CardBlock.Fold})
+            act.setContent(parent=recomposer) { TavernTheme {
+                prefs=LocalAppearance.current
+                CompositionLocalProvider(LocalSaveFile provides { _:String -> }) { Chat(vm,state) }
+            } }
+            fun find(text:String):SemanticsNode? {
+                val root=(act.window.decorView as android.view.ViewGroup).descendants
+                    .filterIsInstance<ViewRootForTest>().firstOrNull() ?: return null
+                // In Robolectric an async projection may invalidate a lazy item without a draw pass.
+                root.measureAndLayoutForTest()
+                fun match(node:SemanticsNode):SemanticsNode? {
+                    if(node.config.getOrNull(SemanticsProperties.Text)?.any{it.text==text}==true)return node
+                    if(node.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(text)==true)return node
+                    return node.children.firstNotNullOfOrNull(::match)
+                }
+                return match(root.semanticsOwner.rootSemanticsNode)
+            }
+            fun click(text:String) {
+                val action=find(text)?.config?.getOrNull(SemanticsActions.OnClick)?.action
+                assertTrue(text,action?.invoke()==true)
+            }
+            await{state.layoutInfo.visibleItemsInfo.isNotEmpty()}
+            assertFalse(prefs.nativeCards)
+            assertNull(find("角色状态"))
+            prefs.enableNativeCards(true)
+            assertTrue(Appearance(act).nativeCards)
+            await{find("角色状态")!=null}
+            main.idleFor(300,TimeUnit.MILLISECONDS)
+            val view=act.window.decorView
+            val image=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(image))
+            val png=File("build/reports/screens/native-card.png")
+            png.parentFile!!.mkdirs()
+            png.outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
+            image.recycle()
+            click("周边")
+            await{find("守塔人")!=null}
+            click("随身物品 · 2")
+            await{find("钥匙、手电筒")!=null}
+            click("去灯塔看看")
+            assertEquals("去灯塔看看",vm.draft)
+            prefs.enableNativeCards(false)
+            await{find("角色状态")==null}
+            assertFalse(Appearance(act).nativeCards)
+            assertEquals(raw,vm.role.current().rows().getJSONObject(0).str("content"))
+            assertEquals(original,vm.output.toString())
+        } finally {
+            ctl.pause().stop().destroy()
+            recomposer.cancel()
+            runner.cancel()
+        }
+    }
+
     @Test fun libraryToConversation() {
         val ctl=Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val act=ctl.get()
@@ -155,10 +363,12 @@ class FlowTest {
             }
             fail("UI did not settle")
         }
-        fun paint(page:String) {
+        fun paint(page:String,sheet:Boolean=false) {
             settle()
+            Snapshot.sendApplyNotifications()
             main.idleFor(450,TimeUnit.MILLISECONDS)
-            val view=act.window.decorView
+            val view=if(sheet) org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView
+                else act.window.decorView
             check(view.width>0 && view.height>0)
             val image=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
             view.draw(Canvas(image))
@@ -169,10 +379,38 @@ class FlowTest {
         }
         settle()
         assertTrue(vm.notice,vm.ready)
-        act.setContent { TavernTheme { Root(vm) } }
+        val themeSheet = mutableStateOf(false)
+        lateinit var appearance: Appearance
+        act.setContent { TavernTheme {
+            appearance=LocalAppearance.current
+            Root(vm)
+            if(themeSheet.value) AppearanceSheet { themeSheet.value=false }
+        } }
         paint("home")
+        assertEquals(LibraryTab.RECENT,vm.tab)
+        vm.tab=LibraryTab.ROLES
+        vm.search="灯塔"
+        vm.libraryFilter=LibraryFilter.WORLD
+        paint("home-search")
+        vm.tab=LibraryTab.FAVORITES
+        vm.clearLibrarySearch()
+        paint("home-favorites")
+        vm.tab=LibraryTab.RECENT
+        assertEquals(NightMode.SYSTEM,appearance.mode)
+        assertEquals(Palette.PINE,appearance.palette)
         vm.openPage(Screen.Model)
         paint("settings")
+        appearance.choose(NightMode.LIGHT,Palette.OCEAN)
+        themeSheet.value=true
+        paint("appearance-light",sheet=true)
+        appearance.choose(NightMode.DARK,Palette.LILAC)
+        paint("appearance-dark",sheet=true)
+        val reloaded=Appearance(act)
+        assertEquals(NightMode.DARK,reloaded.mode)
+        assertEquals(Palette.LILAC,reloaded.palette)
+        themeSheet.value=false
+        paint("settings-dark")
+        appearance.choose(NightMode.SYSTEM,Palette.PINE)
         vm.inspectModel("https://example.org/v1","","",false,true)
         settle()
         assertEquals(vm.notice,listOf("test-model"),vm.fetched)
@@ -274,6 +512,9 @@ class FlowTest {
             "> 风从海面吹来。\n> 远处的灯塔终于亮起。\n" +
             "查看[航海日志](https://example.org) 中的 `*坐标*`。") }
         paint("chat-colors")
+        appearance.choose(NightMode.DARK,Palette.LILAC)
+        paint("chat-dark")
+        appearance.choose(NightMode.SYSTEM,Palette.PINE)
         vm.editRole { it.branch(1) }
         settle()
         assertEquals(2,vm.role.list("chats").size)
@@ -335,6 +576,7 @@ class FlowTest {
         paint("profile")
         val screens=File("build/reports/screens")
         assertFalse(File(screens,"home.png").readBytes().contentEquals(File(screens,"chat.png").readBytes()))
+        assertFalse(File(screens,"chat.png").readBytes().contentEquals(File(screens,"reply.png").readBytes()))
         val restored=Tavern(act.application,engine,http)
         repeat(400){ if(restored.busy){ main.idleFor(20,TimeUnit.MILLISECONDS);Thread.sleep(20) } }
         assertEquals(current!!.str("name"),Presets.active(restored.settings)!!.str("name"))
@@ -406,6 +648,51 @@ class FlowTest {
         assertEquals(1,vm.output.getJSONArray("active").length())
         vm.selectScope(false)
         assertTrue(vm.hasBook && !vm.globalBooks)
+        vm.openPage(Screen.Model)
+        vm.notice=""
+        appearance.choose(NightMode.DARK,Palette.OCEAN)
+        val backupFile=File(act.cacheDir,"backup.zip")
+        val backupUri=Uri.fromFile(backupFile)
+        val picture=fileAvatar.readBytes()
+        vm.backupSelection=Part.entries.toSet()
+        appearance.enableNativeCards(true)
+        vm.exportBackup(backupUri,appearance)
+        settle()
+        assertTrue(vm.notice,backupFile.length()>0)
+        vm.editRole { it.profile().put("name","临时修改") }
+        settle()
+        assertTrue(fileAvatar.delete())
+        appearance.choose(NightMode.LIGHT,Palette.AMBER)
+        appearance.enableNativeCards(false)
+        vm.inspectBackup(backupUri)
+        settle()
+        val inspected=requireNotNull(vm.pendingBackup){vm.notice}
+        assertEquals(Part.entries.toSet(),inspected.parts)
+        assertEquals("1 张",inspected.summary(Part.AVATARS))
+        val rollback=File(act.cacheDir,"rollback").apply{mkdirs()}
+        val sentinel=File(rollback,vm.role.str("id")).apply{writeText("previous")}
+        assertThrows(java.io.IOException::class.java) {
+            inspected.withAvatars({File(rollback,it)}) { throw java.io.IOException("test write failure") }
+        }
+        assertEquals("previous",sentinel.readText())
+        paint("restore",sheet=true)
+        vm.restoreBackup(inspected.parts,appearance)
+        settle()
+        assertNull(vm.notice,vm.pendingBackup)
+        assertEquals("望舒",vm.role.name())
+        assertArrayEquals(picture,fileAvatar.readBytes())
+        assertEquals(NightMode.DARK,appearance.mode)
+        assertEquals(Palette.OCEAN,appearance.palette)
+        assertTrue(appearance.nativeCards)
+        appearance.enableNativeCards(false)
+        assertFalse(inspected.file.exists())
+        assertEquals(1,WorldBooks.inScope(vm.settings,true).size)
+        assertTrue(vm.role.current().rows().length()>0)
+        assertEquals(2,vm.roles.size)
+        val reopenedBackup=Tavern(act.application,engine,http)
+        repeat(400) { if(reopenedBackup.busy){main.idleFor(20,TimeUnit.MILLISECONDS);Thread.sleep(15)} }
+        assertEquals("望舒",reopenedBackup.role.name())
+        appearance.choose(NightMode.SYSTEM,Palette.PINE)
         ctl.pause().stop().destroy()
     }
 }

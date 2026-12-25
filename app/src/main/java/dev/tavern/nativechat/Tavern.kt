@@ -23,10 +23,17 @@ enum class Screen { Library, Chat, Profile, Plugins, Model, History, Preview, Pr
 class Tavern(private val app: Application,private val engine:Engine,private val transport:okhttp3.OkHttpClient): AndroidViewModel(app) {
     constructor(app:Application):this(app,Engine(app.assets.open("engine.js").bufferedReader().use { it.readText() }),Model.client)
     private val db = File(app.filesDir,"library.json")
+    internal val updates=UpdateChecker(app,viewModelScope)
+    internal var pendingBackup by mutableStateOf<Backup?>(null)
+        private set
+    internal var backupSelection=emptySet<Part>()
+    var restoredVersion by mutableIntStateOf(0)
+        private set
     private var library by mutableStateOf(JSONObject())
     val roles get() = library.list("roles")
     val role get() = roles.first()
     val settings get() = library.getJSONObject("settings")
+    internal fun cardSession(rows:List<JSONObject>)=CardSession(engine,role,settings,rows)
     val ready get() = library.has("roles")
     var screen by mutableStateOf(Screen.Library)
     var origin by mutableStateOf(Screen.Library)
@@ -37,8 +44,13 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         set(value) { if(value.isEmpty()) drafts.remove(chatId) else drafts[chatId]=value }
     var generation by mutableStateOf(Generation.SEND)
     var lastFailure by mutableStateOf("")
-    var tab by mutableIntStateOf(0)
+    internal var tab by mutableStateOf(LibraryTab.RECENT)
+    internal var libraryFilter by mutableStateOf(LibraryFilter.ALL)
     var search by mutableStateOf("")
+    fun clearLibrarySearch() {
+        search=""
+        libraryFilter=LibraryFilter.ALL
+    }
     var avatarVersion by mutableIntStateOf(0)
     var networkStatus by mutableStateOf("")
     var fetched by mutableStateOf(emptyList<String>())
@@ -156,6 +168,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                 if (screen==Screen.Model) networkStatus=notice
                 if (generating && pending?.isCanceled()!=true) lastFailure=notice
             } finally {
+                if (generating) StreamingKeepAlive.stop(app)
                 pending = null
                 generating = false
                 partial = ""
@@ -260,8 +273,8 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         }
         replace(library.copyJson().put("roles",JSONArray(listOf(card)+roles)))
         lastFailure=""
-        search=""
-        tab=0
+        clearLibrarySearch()
+        tab=LibraryTab.RECENT
         draft = ""
         screen = Screen.Chat
         refresh()
@@ -359,6 +372,56 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             notice="预设设置已保存"
             refresh()
         }
+    }
+
+    internal fun cancelRestore() {
+        pendingBackup?.file?.delete()
+        pendingBackup=null
+    }
+
+    internal fun inspectBackup(uri:Uri)=task {
+        cancelRestore()
+        pendingBackup=withContext(Dispatchers.IO) {
+            requireNotNull(app.contentResolver.openInputStream(uri)).use{Backup.read(it,app.cacheDir)}
+        }
+    }
+
+    internal fun exportBackup(uri:Uri,appearance:Appearance)=task {
+        val parts=backupSelection
+        val prefs=PreferencesSnapshot(appearance.mode,appearance.palette,updates.automatic,appearance.nativeCards)
+        withContext(Dispatchers.IO) {
+            requireNotNull(app.contentResolver.openOutputStream(uri,"wt")).use {
+                Backup.write(it,library,parts,prefs,::avatar)
+            }
+        }
+        notice="备份已保存，共 ${parts.size} 类"
+    }
+
+    internal fun restoreBackup(parts:Set<Part>,appearance:Appearance)=task {
+        val archive=pendingBackup ?: return@task
+        val changedUrl=Part.MODEL in parts && settings.str("url")!=archive.settings.str("url")
+        val (next,rendered)=withContext(Dispatchers.IO) {
+            val next=archive.restore(library,parts)
+            val current=next.list("roles").firstOrNull()
+            val rendered=if(current==null) JSONObject() else engine.run(current,next.getJSONObject("settings"))
+            if(Part.AVATARS in parts) archive.withAvatars(::avatar){write(next)} else write(next)
+            next to rendered
+        }
+        if(Part.APP in parts) archive.preferences?.let {
+            appearance.choose(it.mode,it.palette)
+            appearance.enableNativeCards(it.nativeCards)
+            updates.setAuto(it.automatic)
+        }
+        selectBook("")
+        library=next
+        output=rendered
+        if(Part.AVATARS in parts)avatarVersion++
+        if(Part.CHATS in parts)lastFailure=""
+        networkStatus=""
+        fetched=emptyList()
+        if(Part.MODEL in parts || Part.BOOKS in parts)restoredVersion++
+        cancelRestore()
+        notice=if(changedUrl)"已恢复，接口已更换，请重新填写密钥" else "已恢复 ${parts.size} 类配置"
     }
 
     fun export(uri:Uri) = task {
@@ -568,6 +631,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             val call=withContext(Dispatchers.Default){Model.request(config,key,prompt,transport)}
             pending=call
             generating=true
+            StreamingKeepAlive.start(app)
             val bodyOnly=ReplyBody.enabled(Presets.active(settings)) && kind!=Generation.IMPERSONATE
             val answer=withContext(Dispatchers.IO) {
                 Model.readAll(call){ s ->
@@ -614,5 +678,5 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     }
 
     fun stop() { pending?.cancel() }
-    override fun onCleared() { stop() }
+    override fun onCleared() { stop(); cancelRestore() }
 }

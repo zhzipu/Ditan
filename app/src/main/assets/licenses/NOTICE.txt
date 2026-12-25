@@ -9,6 +9,9 @@ https://github.com/SillyTavern/SillyTavern
 
 Third-party components retain their respective licenses.
 
+jsoup 1.22.2 (MIT) https://jsoup.org/ — see jsoup.txt
+Coil 3.5.0 (Apache-2.0) https://github.com/coil-kt/coil — see Apache-2.0.txt
+
 QuickJS-NG 0.18.0 (MIT)
 https://github.com/quickjs-ng/quickjs
 License and copyright notices: ../QuickJS-LICENSE.txt

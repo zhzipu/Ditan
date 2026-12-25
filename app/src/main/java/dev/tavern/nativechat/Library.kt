@@ -2,10 +2,15 @@ package dev.tavern.nativechat
 
 import androidx.compose.ui.res.stringResource
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.*
@@ -17,9 +22,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -28,7 +38,17 @@ import kotlin.random.Random
 
 // Original, resolution-independent coastal scene for the library and sample avatar.
 @Composable fun Coast(modifier:Modifier,portrait:Boolean=false) {
+    val palette = LocalAppearance.current.palette
+    val dark = LocalDark.current
     Canvas(modifier) {
+        fun shade(original:Long, strength:Float=.7f):Color {
+            val source = Color(original)
+            val tint = if (palette == Palette.PINE) source else {
+                val hue = if (source.luminance() > .12f) palette.night else palette.day
+                lerp(source, hue, strength * .65f)
+            }
+            return if(dark) lerp(tint,Color.Black,.23f) else tint
+        }
         val h=size.height
         val w=size.width
         val center=if(portrait) w*.5f else w-h*.48f
@@ -41,9 +61,12 @@ import kotlin.random.Random
                 if(i==0) p.moveTo(v.x,v.y) else p.lineTo(v.x,v.y)
             }
             p.close()
-            drawPath(p,Color(color))
+            drawPath(p,when(color) {
+                0xff5c8980L,0xff173b3cL,0xff153538L,0xff102e32L -> shade(color)
+                else -> Color(color)
+            })
         }
-        drawRect(Brush.verticalGradient(listOf(Color(0xff173c48),Color(0xff49847f),Color(0xfff4bf87)),endY=sea))
+        drawRect(Brush.verticalGradient(listOf(shade(0xff173c48,1f),shade(0xff49847f,1f),shade(0xfff4bf87,.22f)),endY=sea))
         val moon=point(-.14f,.32f)
         drawCircle(Brush.radialGradient(listOf(Color(0x6affcf88),Color.Transparent),moon,h*.38f),h*.38f,moon)
         drawCircle(Color(0xffffe3ae),h*.127f,moon)
@@ -52,7 +75,7 @@ import kotlin.random.Random
             drawCircle(Color(0xb5ffe7b8),h*(.001f+random.nextFloat()*.003f),point(random.nextFloat()*1.6f-1.1f,random.nextFloat()*.46f))
         }
         facet(0xff5c8980,-2f,.70f,-2f,.46f,-1f,.5f,-.66f,.61f,-.44f,.54f,-.27f,.60f,-.2f,.665f,.18f,.55f,.36f,.47f,.65f,.57f,.7f,.7f)
-        drawRect(Brush.verticalGradient(listOf(Color(0xff427e79),Color(0xff173e48)),startY=sea),Offset(0f,sea),Size(w,h-sea))
+        drawRect(Brush.verticalGradient(listOf(shade(0xff427e79),shade(0xff173e48)),startY=sea),Offset(0f,sea),Size(w,h-sea))
         repeat(54) {
             val y=.67f+random.nextFloat()*.31f
             val x=-.14f+(random.nextFloat()-.5f)*(y-.51f)*.98f
@@ -67,7 +90,7 @@ import kotlin.random.Random
         facet(0x50fff1be,-.56f,.19f,.125f,.28f,.125f,.316f,-.56f,.44f)
         for(y in listOf(.41f,.515f,.605f)) drawLine(Color(0xff265052),point(.127f,y),point(.127f,y+.031f),h*.014f)
         facet(0xff102e32,-.14f,1f,.12f,.89f,.26f,.79f,.6f,.74f,.6f,1f)
-        if(!portrait) drawRect(Brush.horizontalGradient(0f to Color(0xff102e32),.36f to Color(0xf5123539),.75f to Color.Transparent))
+        if(!portrait) drawRect(Brush.horizontalGradient(0f to shade(0xff102e32,.48f),.36f to shade(0xff123539,.48f).copy(alpha=.97f),.75f to Color.Transparent))
     }
 }
 
@@ -87,28 +110,129 @@ fun shortDate(time:Long):String {
         trailingIcon={if(query.isNotEmpty())Action(I.Close,"清空"){onChange("")}})
 }
 
+internal enum class LibraryTab(val label:String) {
+    RECENT("最近"), FAVORITES("收藏"), ROLES("角色")
+}
+
+internal enum class LibraryFilter(val label:String) {
+    ALL("全部"), FAVORITES("仅收藏"), MULTIPLE("多段对话"), WORLD("有世界书"), RULES("有正则")
+}
+
+private fun JSONObject.worldCount(settings:JSONObject):Int {
+    val embedded=if(optBoolean("bookOn",true)) optJSONArray("world")?.length() ?: 0 else 0
+    return embedded + WorldBooks.boundBooks(this,settings).sumOf { it.optJSONArray("world")?.length() ?: 0 }
+}
+
+internal data class LibraryRow(val roleIndex:Int, val chatIndex:Int, val chat:JSONObject, val match:String?) {
+    val updated=chat.optLong("updated",chat.optLong("time"))
+}
+
+// Keep the original indices: selecting a search result must open the matching conversation.
+internal fun libraryRows(roles:List<JSONObject>, settings:JSONObject, tab:LibraryTab,
+                         filter:LibraryFilter, query:String):List<LibraryRow> {
+    val keyword=query.trim()
+    val bodyOnly=keyword.isNotEmpty() && ReplyBody.enabled(Presets.active(settings))
+    val rows=mutableListOf<LibraryRow>()
+    for((i,role) in roles.withIndex()) {
+        if((tab==LibraryTab.FAVORITES || filter==LibraryFilter.FAVORITES) && !role.optBoolean("favorite")) continue
+        val chats=role.list("chats")
+        if(filter==LibraryFilter.MULTIPLE && chats.size<2) continue
+        if(filter==LibraryFilter.WORLD && role.worldCount(settings)==0) continue
+        if(filter==LibraryFilter.RULES && (role.optJSONArray("rules")?.length() ?: 0)==0) continue
+        val profile=role.profile()
+        val tags=profile.optJSONArray("tags")
+        val roleMatches=keyword.isEmpty() || role.name().contains(keyword,true) ||
+            profile.str("creator").contains(keyword,true) ||
+            (tags!=null && (0 until tags.length()).any { tags.optString(it).contains(keyword,true) })
+        for((j,chat) in chats.withIndex()) {
+            val match=if(roleMatches) null else chat.findMatch(keyword,bodyOnly) ?: continue
+            rows.add(LibraryRow(i,j,chat,match))
+            if(tab!=LibraryTab.RECENT) break
+        }
+    }
+    if(tab==LibraryTab.RECENT) rows.sortByDescending { it.updated }
+    return rows
+}
+
+private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
+    val title=label()
+    if(title.contains(keyword,true)) return title
+    val messages=rows()
+    for(i in messages.length()-1 downTo 0) {
+        val message=messages.optJSONObject(i) ?: continue
+        val raw=message.str("content")
+        val text=if(bodyOnly && message.str("role")=="assistant") {
+            if(!raw.contains(keyword,true)) continue
+            ReplyBody.extract(raw)
+        } else raw
+        val at=text.indexOf(keyword,ignoreCase=true)
+        if(at>=0) {
+            val start=(at-8).coerceAtLeast(0)
+            return (if(start>0) "…" else "") + text.substring(start,minOf(text.length,at+80)).replace('\n',' ')
+        }
+    }
+    return null
+}
+
+@Composable private fun LibrarySearch(vm:Tavern) {
+    var expanded by remember { mutableStateOf(false) }
+    val focus=LocalFocusManager.current
+    val filter=vm.libraryFilter
+    val active=filter!=LibraryFilter.ALL
+    OutlinedTextField(vm.search,{vm.search=it},Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=4.dp),
+        singleLine=true,shape=RoundedCornerShape(16.dp),
+        colors=OutlinedTextFieldDefaults.colors(unfocusedContainerColor=Panel,
+            unfocusedBorderColor=MaterialTheme.colorScheme.outlineVariant),
+        placeholder={Text("搜索角色、标签或对话",fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)},
+        leadingIcon={Icon(I.Search,null,Modifier.size(21.dp),tint=Muted)},
+        keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
+        keyboardActions=KeyboardActions(onSearch={focus.clearFocus()}),
+        trailingIcon={
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                if(vm.search.isNotEmpty()) Action(I.Close,"清空搜索"){vm.search=""}
+                VerticalDivider(Modifier.height(20.dp))
+                Box {
+                    TextButton({focus.clearFocus();expanded=true},contentPadding=PaddingValues(horizontal=12.dp)) {
+                        Icon(I.FilterList,null,Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if(active)filter.label else "筛选")
+                    }
+                    DropdownMenu(expanded,{expanded=false}) {
+                        LibraryFilter.entries.forEach { option ->
+                            DropdownMenuItem(text={Text(option.label)},onClick={vm.libraryFilter=option;expanded=false},
+                                trailingIcon={if(option==filter) Icon(I.Check,null,tint=Pine)})
+                        }
+                    }
+                }
+            }
+        })
+}
+
 @Composable fun Library(vm:Tavern,pick:(String)->Unit) {
     var adding by remember {mutableStateOf(false)}
-    var searching by remember {mutableStateOf(vm.search.isNotBlank())}
     val roles=vm.roles
-    val bodyOnly=remember(vm.settings){ReplyBody.enabled(Presets.active(vm.settings))}
+    val settings=vm.settings
+    val bodyOnly=remember(settings){ReplyBody.enabled(Presets.active(settings))}
+    val tab=vm.tab
+    val recent=tab==LibraryTab.RECENT
+    val filter=vm.libraryFilter
     val keyword=vm.search.trim()
-    val all=remember(roles,vm.tab,keyword) {
-        roles.flatMapIndexed { index,role ->
-            val chats=role.list("chats")
-            (if(vm.tab==1)chats else chats.take(1)).mapIndexedNotNull { j,chat ->
-                if(vm.tab==2 && !role.optBoolean("favorite")) null
-                else if(keyword.isNotEmpty() && !role.name().contains(keyword,true) &&
-                    !chat.label().contains(keyword,true) && !chat.list("messages").any { it.str("content").contains(keyword,true) }) null
-                else Triple(index,j,chat)
-            }
-        }.let { if(vm.tab==1) it.sortedByDescending { t-> t.third.optLong("updated",t.third.optLong("time")) } else it }
+    val searching=keyword.isNotEmpty() || filter!=LibraryFilter.ALL
+    val state=rememberLazyListState()
+    val focus=LocalFocusManager.current
+    // A new query or library snapshot invalidates the previous results and their indices.
+    val all=key(roles,settings,tab,filter,keyword) {
+        if(keyword.isEmpty()) remember { libraryRows(roles,settings,tab,filter,keyword) }
+        else produceState<List<LibraryRow>?>(null) {
+            value=withContext(Dispatchers.Default) { libraryRows(roles,settings,tab,filter,keyword) }
+        }.value
     }
+    LaunchedEffect(tab,filter,keyword) { state.scrollToItem(0) }
+    BackHandler(searching) { focus.clearFocus();vm.clearLibrarySearch() }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(20.dp,12.dp,14.dp,10.dp),verticalAlignment=Alignment.CenterVertically) {
             Text(stringResource(R.string.app_name),fontSize=27.sp,fontWeight=FontWeight.Bold,letterSpacing=1.sp,modifier=Modifier.weight(1f))
-            Action(I.Search,"搜索",!vm.busy){ searching=!searching;vm.search="" }
-            Action(I.Tune,"模型与对话",!vm.busy){vm.openPage(Screen.Model)}
+            Action(I.Tune,"设置",!vm.busy){vm.openPage(Screen.Model)}
             Box {
                 FilledIconButton(onClick={adding=true},enabled=!vm.busy) { Icon(I.Add,"添加角色") }
                 DropdownMenu(adding,{adding=false}) {
@@ -117,9 +241,8 @@ fun shortDate(time:Long):String {
                 }
             }
         }
-        if(searching) Box(Modifier.padding(20.dp,4.dp)) {SearchField(vm.search,"搜索角色或聊天内容"){vm.search=it}}
-        LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(bottom=32.dp)) {
-            if(roles.isNotEmpty() && !searching) item {
+        LazyColumn(Modifier.fillMaxSize(),state=state,contentPadding=PaddingValues(bottom=32.dp)) {
+            if(recent && roles.isNotEmpty() && !searching) item {
                 val first=roles.first()
                 Box(Modifier.padding(horizontal=20.dp,vertical=8.dp).fillMaxWidth().height(172.dp).clip(Rounded)
                     .clickable(enabled=!vm.busy){vm.select(0)}) {
@@ -131,7 +254,7 @@ fun shortDate(time:Long):String {
                         }
                         Column {
                             Text(first.name(),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis)
-                            Text(chatText(first.current().snippet(bodyOnly), Color(0xff9fdac9), dark=true),fontSize=13.sp,lineHeight=20.sp,color=Color(0xffd2e1dc),maxLines=2,overflow=TextOverflow.Ellipsis)
+                            Text(chatText(first.current().snippet(bodyOnly), LocalAppearance.current.palette.night, dark=true),fontSize=13.sp,lineHeight=20.sp,color=Color(0xffe0e4e6),maxLines=2,overflow=TextOverflow.Ellipsis)
                         }
                         Row(verticalAlignment=Alignment.CenterVertically) {
                             Text("继续对话  ",color=Color.White,fontSize=14.sp,fontWeight=FontWeight.Medium)
@@ -140,35 +263,52 @@ fun shortDate(time:Long):String {
                     }
                 }
             }
-            item {
-                Row(Modifier.padding(14.dp,8.dp,12.dp,2.dp),verticalAlignment=Alignment.CenterVertically) {
-                    listOf("角色","最近","收藏").forEachIndexed { i,label ->
-                        val selected=vm.tab==i
-                        Column(Modifier.clip(Rounded).clickable{vm.tab=i}.padding(10.dp,9.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                            Text(label,color=if(selected) Ink else Muted,fontSize=17.sp,fontWeight=if(selected)FontWeight.Bold else FontWeight.Normal)
-                            Spacer(Modifier.height(6.dp))
-                            Box(Modifier.size(18.dp,3.dp).background(if(selected)Pine else Color.Transparent,CircleShape))
+            stickyHeader(key="library-controls") {
+                Column(Modifier.background(Paper).padding(bottom=6.dp)) {
+                    Row(Modifier.padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Row(Modifier.selectableGroup()) {
+                            LibraryTab.entries.forEach { option ->
+                                val selected=tab==option
+                                Column(Modifier.clip(Rounded).selectable(selected,role=Role.Tab,onClick={vm.tab=option})
+                                    .padding(10.dp,9.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                                    Text(option.label,color=if(selected) Ink else Muted,fontSize=17.sp,fontWeight=if(selected)FontWeight.Bold else FontWeight.Normal)
+                                    Spacer(Modifier.height(6.dp))
+                                    Box(Modifier.size(18.dp,3.dp).background(if(selected)Pine else Color.Transparent,CircleShape))
+                                }
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if(searching) {
+                            TextButton({focus.clearFocus();vm.clearLibrarySearch()}) { Text("重置") }
+                        } else {
+                            TextButton({pick("role")},enabled=!vm.busy){ Icon(I.FileDownload,null,Modifier.size(17.dp));Text(" 导入") }
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    TextButton({pick("role")},enabled=!vm.busy){ Icon(I.FileDownload,null,Modifier.size(17.dp));Text(" 导入") }
+                    LibrarySearch(vm)
                 }
             }
-            items(all,key={it.third.str("id")}) { (i,j,chat) ->
+            if(all==null) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(20.dp)) }
+            items(all.orEmpty(),key={it.chat.str("id")}) { row ->
+                val (i,j,chat,match)=row
                 val role=roles[i]
                 Row(Modifier.fillMaxWidth().clickable(enabled=!vm.busy){vm.select(i,j)}.padding(21.dp,13.dp),verticalAlignment=Alignment.CenterVertically) {
                     Portrait(vm,role,52)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                        val title=if(recent) chat.label() else null
                         Row(verticalAlignment=Alignment.CenterVertically) {
-                            Text(if(vm.tab==1)role.name()+" · "+chat.label() else role.name(),Modifier.weight(1f),fontWeight=FontWeight.SemiBold,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                            if(vm.tab==1) Text(shortDate(chat.optLong("updated",chat.optLong("time"))),color=Muted,fontSize=12.sp)
+                            Text(if(title!=null)role.name()+" · "+title else role.name(),Modifier.weight(1f),fontWeight=FontWeight.SemiBold,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            if(recent) Text(shortDate(row.updated),color=Muted,fontSize=12.sp)
                         }
-                        val embeddedCount=if(role.optBoolean("bookOn",true))role.optJSONArray("world")?.length()?:0 else 0
-                        Text(chatText(if(vm.tab==1)chat.snippet(bodyOnly) else role.list("chats").size.toString()+" 段对话  ·  "+(embeddedCount+WorldBooks.boundBooks(role,vm.settings).sumOf{it.optJSONArray("world")?.length()?:0})+" 条世界书 · "+role.list("rules").size+" 条正则"),
+                        val summary=when {
+                            match!=null && match!=title -> match
+                            recent -> chat.snippet(bodyOnly)
+                            else -> "${role.list("chats").size} 段对话  ·  ${role.worldCount(settings)} 条世界书 · ${role.list("rules").size} 条正则"
+                        }
+                        Text(chatText(summary),
                             fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=Muted)
                     }
-                    if(vm.tab!=1) {
+                    if(!recent) {
                         val fav=role.optBoolean("favorite")
                         IconButton(onClick={vm.change { it.list("roles")[i].put("favorite",!fav) }},enabled=!vm.busy) {
                             Icon(if(fav) I.Star else I.StarBorder,if(fav)"取消收藏" else "收藏",tint=if(fav)Color(0xffcd893d) else Muted)
@@ -176,8 +316,12 @@ fun shortDate(time:Long):String {
                     }
                 }
             }
-            if(all.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(30.dp),contentAlignment=Alignment.Center) {
-                Note(when {keyword!="" -> "未找到相关内容"; vm.tab==2 -> "点角色旁的星标即可收藏";else -> "点右上角的加号新建角色" })
+            if(all!=null && all.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(30.dp),contentAlignment=Alignment.Center) {
+                Note(when {
+                    searching -> "没有匹配的结果，试试其他关键词或重置筛选"
+                    tab==LibraryTab.FAVORITES -> "在「角色」页点星标即可收藏"
+                    else -> "点右上角的加号新建角色"
+                })
             }}
             if(vm.settings.str("model").isBlank() && !searching) item {
                 Surface(onClick={vm.openPage(Screen.Model)},modifier=Modifier.padding(20.dp,16.dp),enabled=!vm.busy,shape=Rounded,color=Mist) {

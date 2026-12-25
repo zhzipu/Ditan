@@ -6,6 +6,16 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
     init { if(evaluateOnHost==null) System.loadLibrary("tavern") }
     private external fun evaluate(input: ByteArray): ByteArray?
 
+    private fun invokeEngine(args:JSONObject):JSONObject {
+        val source = code + "\nrunTavern(JSON.parse(" + JSONObject.quote(args.toString()) + "))"
+        val result = (evaluateOnHost ?: ::evaluate)(source.encodeToByteArray()) ?: error("处理超时或内容过大，请关闭相关插件或缩短对话")
+        return JSONObject(result.decodeToString())
+    }
+
+    // No write pass, events, world book, or prompt construction for a visible card.
+    internal fun displayCard(args:JSONObject):String =
+        invokeEngine(args.put("event","CARD_DISPLAY")).getString("result")
+
     fun run(role: JSONObject, config: JSONObject, event: String = "", index: Int = -1, button: String = "", mode:String="normal"): JSONObject {
         val settings=Presets.config(config)
         val chat=role.current()
@@ -58,9 +68,7 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
                 args.put("rules",org.json.JSONArray(combined)).put("rulesOn",true)
             }
         }
-        val source = code + "\nrunTavern(JSON.parse(" + JSONObject.quote(args.toString()) + "))"
-        val result = (evaluateOnHost ?: ::evaluate)(source.encodeToByteArray()) ?: error("处理超时或内容过大，请关闭相关插件或缩短对话")
-        val out = JSONObject(result.decodeToString())
+        val out = invokeEngine(args)
         if(bodyOnly) {
             val display=out.getJSONArray("display")
             out.list("messages").forEachIndexed { i,row->
