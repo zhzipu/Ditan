@@ -28,6 +28,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import coil3.SingletonImageLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -46,6 +47,7 @@ class MainActivity: ComponentActivity() {
     private val vm by viewModels<Tavern>()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SingletonImageLoader.setSafe { context -> chatImageLoader(context) }
         enableEdgeToEdge()
         setContent {
             TavernTheme {
@@ -92,7 +94,7 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
         }
         vm.exportKind=type
         val title=when(type) {
-            "preset","prompts","bias","presetRules" -> Presets.active(vm.settings)!!.str("name")
+            "preset","prompts","bias","presetRules" -> vm.currentPreset!!.str("name")
             "world" -> vm.book().optJSONObject(if(vm.bookId.isEmpty())"worldMeta" else "meta")?.str("name")?.ifBlank{vm.role.name()} ?: vm.role.name()
             else -> vm.role.name()
         }
@@ -104,6 +106,7 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
         if (vm.ready) key(vm.screen) {
             when(vm.screen) {
                 Screen.Library -> Library(vm,pick)
+                Screen.Chub -> ChubPage(vm)
                 Screen.Chat -> Chat(vm)
                 Screen.Plugins -> Plugins(vm,pick)
                 Screen.Model -> key(vm.restoredVersion){Settings(vm)}

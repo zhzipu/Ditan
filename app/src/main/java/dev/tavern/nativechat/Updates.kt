@@ -1,18 +1,24 @@
 package dev.tavern.nativechat
 
 import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.os.Environment
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
@@ -32,7 +38,9 @@ internal data class ReleaseInfo(val version:String, val notes:String, val url:St
         return false
     }
     companion object {
-        const val endpoint="https://api.github.com/repos/zhzipu/Ditan/releases/latest"
+        private const val project="zhzipu/Ditan"
+        const val repository="https://github.com/$project"
+        const val endpoint="https://api.github.com/repos/$project/releases/latest"
         private fun parts(s:String):List<Int> {
             require(Regex("""\d{1,8}\.\d{1,8}\.\d{1,8}""").matches(s))
             return s.split('.').map(String::toInt)
@@ -42,7 +50,7 @@ internal data class ReleaseInfo(val version:String, val notes:String, val url:St
             val tag=json.getString("tag_name")
             val version=tag.removePrefix("v")
             parts(version)
-            val url="https://github.com/zhzipu/Ditan/releases/download/$tag/Ditan-$version.apk"
+            val url="$repository/releases/download/$tag/Ditan-$version.apk"
             val apk=json.list("assets").firstOrNull { it.str("browser_download_url")==url && it.str("state")=="uploaded" }
             return ReleaseInfo(version,json.str("body").take(5000),apk?.str("browser_download_url"),apk?.optLong("size")?:0)
         }
@@ -65,7 +73,7 @@ internal data class ReleaseInfo(val version:String, val notes:String, val url:St
 
 internal class UpdateChecker(context:Context,private val scope: CoroutineScope) {
     private val prefs=context.getSharedPreferences("updates",Context.MODE_PRIVATE)
-    var automatic by mutableStateOf(prefs.getBoolean("auto",false))
+    var automatic by mutableStateOf(prefs.getBoolean("auto",true))
         private set
     var checking by mutableStateOf(false)
         private set
@@ -150,6 +158,8 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
 
 @Composable internal fun GeneralSettings(vm:Tavern,openThemes:()->Unit,openBackup:()->Unit) {
     val updates=vm.updates
+    var about by remember { mutableStateOf(false) }
+    if(about)AboutDialog { about=false }
     Surface(shape=Rounded,color=Panel) {
         Column {
             AppearanceRow(openThemes)
@@ -170,6 +180,47 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
                 }
                 Toggle("启动时检查更新",updates.automatic,change=updates::setAuto)
             }
+            HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
+            Surface(onClick={about=true},color=Panel) {
+                Row(Modifier.fillMaxWidth().padding(16.dp,13.dp),verticalAlignment=Alignment.CenterVertically) {
+                    Icon(I.Info,null,tint=Pine)
+                    Text("关于",Modifier.weight(1f).padding(start=10.dp))
+                    Icon(I.ChevronRight,null,tint=Muted)
+                }
+            }
         }
     }
+}
+
+@Composable private fun AboutDialog(close:()->Unit) {
+    val context=LocalContext.current
+    val links=LocalUriHandler.current
+    var copied by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    AlertDialog(onDismissRequest=close,title={Text("关于"+stringResource(R.string.app_name))},
+        text={
+            Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                Text("版本 "+BuildConfig.VERSION_NAME,color=Muted)
+                Text("在 Android 上导入角色卡，连接自己的模型服务，开始角色对话。")
+                Surface(onClick={
+                    try { links.openUri(ReleaseInfo.repository) }
+                    catch(_:IllegalArgumentException) { failed=true }
+                },shape=Rounded,color=Mist) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment=Alignment.CenterVertically) {
+                            Text("GitHub 项目主页",Modifier.weight(1f),color=Pine)
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew,null,Modifier.size(18.dp),tint=Pine)
+                        }
+                        Text(ReleaseInfo.repository,fontSize=14.sp)
+                    }
+                }
+                if(failed)Note("无法打开浏览器，请复制链接后访问。")
+            }
+        },
+        dismissButton={TextButton({
+            context.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("GitHub",ReleaseInfo.repository))
+            copied=true
+        }){Text(if(copied)"已复制" else "复制链接")}},
+        confirmButton={TextButton(close){Text("关闭")}})
 }

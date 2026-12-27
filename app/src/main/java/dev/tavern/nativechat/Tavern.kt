@@ -17,8 +17,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.zip.ZipFile
 
-enum class Screen { Library, Chat, Profile, Plugins, Model, History, Preview, Preset, WebPanel }
+enum class Screen { Library, Chat, Profile, Plugins, Model, History, Preview, Preset, WebPanel, Chub }
 
 class Tavern(private val app: Application,private val engine:Engine,private val transport:okhttp3.OkHttpClient): AndroidViewModel(app) {
     constructor(app:Application):this(app,Engine(app.assets.open("engine.js").bufferedReader().use { it.readText() }),Model.client)
@@ -33,6 +34,24 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     val roles get() = library.list("roles")
     val role get() = roles.first()
     val settings get() = library.getJSONObject("settings")
+    private val translationPrefs by lazy {
+        app.getSharedPreferences("chub_translation",android.content.Context.MODE_PRIVATE)
+    }
+    internal var chubTranslation by mutableStateOf(TranslationOptions.load(translationPrefs))
+        private set
+    internal fun saveChubTranslation(value:TranslationOptions) {
+        value.save(translationPrefs)
+        chubTranslation=value
+    }
+    internal fun translator(value:TranslationOptions)=ChubTranslator.create(value,settings,transport)
+    internal val chubPreviews=ChubPreviewCache(app)
+    internal val cardTranslations=CardTranslationQueue(app,viewModelScope,chubPreviews)
+    internal val chubLabels by lazy {
+        ChubLabels(app.getSharedPreferences("chub_tag_translations",android.content.Context.MODE_PRIVATE)) {
+            ChubLabels.request(settings,transport,it)
+        }
+    }
+    val currentPreset get()=Presets.active(settings,roles.firstOrNull()?.current())
     internal fun cardSession(rows:List<JSONObject>)=CardSession(engine,role,settings,rows)
     val ready get() = library.has("roles")
     var screen by mutableStateOf(Screen.Library)
@@ -110,10 +129,23 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     var notice by mutableStateOf("")
     var busy by mutableStateOf(false)
     var generating by mutableStateOf(false)
+    var summarizing by mutableStateOf(false)
+        private set
+    @Volatile private var stopRequested=false
+    private val replyDrafts=ReplyDrafts(File(app.noBackupFilesDir,"unfinished_replies"))
+    internal var recoveryStatus by mutableStateOf("")
+        private set
+
+    internal fun canResumeReply():Boolean {
+        val chat=role.current()
+        return replyDrafts[replyDrafts.key(role,chat,settings)].isNotBlank() && Presets.config(settings,chat).optInt("n",1)==1
+    }
+    var completedReplies by mutableIntStateOf(0)
+        private set
     var partial by mutableStateOf("")
     var output by mutableStateOf(JSONObject())
     var preview by mutableStateOf(JSONObject())
-    private var pending: Call? = null
+    @Volatile private var pending: Call? = null
 
     init {
         task {
@@ -128,8 +160,11 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                         .put("system","以角色身份自然地继续对话。").put("stream",true))
                 }
                 if(BundledPreset.installOnce(stored.getJSONObject("settings"),::presetSource)) write(stored)
+                replyDrafts.restore(stored)
                 stored
             }
+            try { cardTranslations.restore(value.list("roles").map { it.str("id") }.toSet()) }
+            catch(_:android.database.sqlite.SQLiteException){notice="无法读取本地翻译任务，请检查存储空间。"}
             library = value
             refresh()
         }
@@ -142,21 +177,22 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     fun resetPreset(index:Int)=updateLibrary(Screen.Preset,"已恢复预设") {
         val presets=it.getJSONObject("settings").getJSONArray("presets")
-        val current=presets.getJSONObject(index)
+        val chat=it.list("roles").first().current()
+        val current=chat.optJSONObject("sessionPreset") ?: presets.getJSONObject(index)
         val restored=if(BundledPreset.isBuiltIn(current)) BundledPreset.create(presetSource())
             else Presets.starter(current.str("name"))
-        presets.put(index,restored)
+        if(chat.has("sessionPreset"))chat.put("sessionPreset",restored) else presets.put(index,restored)
     }
 
-    private fun task(block:suspend ()->Unit) {
+    private fun task(failurePrefix:String="",block:suspend ()->Unit) {
         if (busy) return
         busy = true
         viewModelScope.launch {
             try { block() }
             catch (e:CancellationException) { throw e }
             catch (e:Exception) {
-                notice = when {
-                    pending?.isCanceled() == true -> "已停止生成"
+                notice = failurePrefix + when {
+                    generating && stopRequested -> "已停止生成"
                     e is JSONException -> "数据格式不正确，请检查文件或模型响应"
                     e is java.net.SocketTimeoutException -> "响应超时，请检查网络或换用其他模型"
                     e is java.net.UnknownHostException -> "无法解析服务器地址，请检查域名和网络"
@@ -166,11 +202,13 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                     else -> e.message?.take(240) ?: "处理失败"
                 }
                 if (screen==Screen.Model) networkStatus=notice
-                if (generating && pending?.isCanceled()!=true) lastFailure=notice
+                if (generating && !summarizing && !stopRequested) lastFailure=notice
             } finally {
                 if (generating) StreamingKeepAlive.stop(app)
                 pending = null
                 generating = false
+                summarizing=false
+                recoveryStatus=""
                 partial = ""
                 busy = false
             }
@@ -186,6 +224,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         Files.move(stage.toPath(),db.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
         val backup=File(db.path+".bak")
         if(backup.exists()) backup.delete()
+        replyDrafts.prune(value)
     }
 
     private suspend fun replace(next:JSONObject) {
@@ -204,7 +243,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         screen = when(screen) {
             Screen.Model,Screen.Profile -> origin
             Screen.WebPanel -> (panel?.from ?: Screen.Chat).also {panel=null}
-            Screen.Chat -> Screen.Library
+            Screen.Chat,Screen.Chub -> Screen.Library
             else -> Screen.Chat
         }
     }
@@ -230,6 +269,49 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         edit(it.getJSONArray("roles").getJSONObject(0))
     }
 
+    internal fun openTranslationProfile(id:String) {
+        if(busy)return
+        origin=Screen.Chat
+        selectBook("")
+        change(Screen.Profile) { next->
+            val all=next.list("roles").toMutableList()
+            val selected=all.first { it.str("id")==id }
+            all.remove(selected)
+            all.add(0,selected)
+            next.put("roles",JSONArray(all))
+        }
+    }
+
+    internal fun saveProfile(profile:JSONObject,applied:CardTranslationTask?)=task {
+        val edited=profile.copyJson()
+        val next=withContext(Dispatchers.Default) {
+            val updated=library.copyJson()
+            val target=updated.list("roles").first()
+            if(applied!=null) {
+                check(target.str("id")==applied.id && applied.matches(translationSource(target))) {
+                    "角色设定已变化，请重新翻译。"
+                }
+                target.put("world",checkNotNull(applied.result).getJSONArray("world"))
+            }
+            target.put("profile",edited)
+            if(applied!=null)target.newChat(updated.getJSONObject("settings").str("user"))
+            updated
+        }
+        replace(next)
+        if(applied!=null) {
+            lastFailure=""
+            cardTranslations.remove(applied)
+        }
+        screen=Screen.Chat
+        refresh()
+    }
+
+    fun setChatCompression(enabled:Boolean) = change { db ->
+        val chat=db.list("roles").first().current()
+        val prefs=Compression.options(db.getJSONObject("settings"),chat)?.copyJson() ?: Compression.defaults()
+        chat.put("compression",prefs.put("enabled",enabled))
+    }
+
     fun select(i:Int, chatIndex:Int=0) {
         selectBook("")
         lastFailure=""
@@ -237,6 +319,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             val all = it.list("roles").toMutableList()
             all.add(0,all.removeAt(i))
             all.first().openChat(chatIndex)
+            all.first().current().remove("hideFromRecent")
             it.put("roles",JSONArray(all))
         }
     }
@@ -252,7 +335,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                 else -> settings.str("secret")
             }
         }
-        for(k in listOf("worldBooks","wi"))config.put(k,settings.opt(k))
+        for(k in listOf("worldBooks","wi","ruleOptions","compression"))config.put(k,settings.opt(k))
         config.put("secret", encrypted).put("presets",settings.optJSONArray("presets")).put("activePreset",settings.optInt("activePreset",-1))
         replace(library.copyJson().put("settings",config))
         screen = origin
@@ -265,12 +348,18 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         insert(card)
     }
 
+    internal fun importChub(download:ChubDownload)=task("导入失败：") {
+        val card=download.role
+        val avatarSaved=withContext(Dispatchers.IO) {
+            runCatching { picture(download.png,card) }.isSuccess
+        }
+        insert(card)
+        notice="已导入「${card.name()}」"+if(avatarSaved)"" else " · 头像无法解码，已使用首字"
+    }
+
     private suspend fun insert(card:JSONObject) {
         selectBook("")
-        if(card.list("world").isEmpty() && card.str("worldName").isNotBlank()) {
-            val linked=WorldBooks.inScope(settings,false).filter{it.optJSONObject("meta")?.str("name")==card.str("worldName")}
-            if(linked.size==1)WorldBooks.link(card,linked.single().str("id"),true)
-        }
+        card.linkImportedBook(settings)
         replace(library.copyJson().put("roles",JSONArray(listOf(card)+roles)))
         lastFailure=""
         clearLibrarySearch()
@@ -286,15 +375,91 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     }
 
     fun avatar(id:String) = File(app.filesDir, "avatar-" + id + ".jpg")
-    fun removeRole() = task {
-        val old = avatar(role.str("id"))
-        val next = library.copyJson()
-        next.getJSONArray("roles").remove(0)
+    fun removeRole() = removeRoles(setOf(role.getString("id")))
+
+    private fun selectedRoles(ids:Set<String>):List<JSONObject> {
+        val selected=roles.filter { it.str("id") in ids }
+        require(ids.isNotEmpty() && selected.size==ids.size) { "角色列表已变化，请重新选择" }
+        return selected
+    }
+
+    internal fun removeRoles(ids:Set<String>) = task {
+        val removed=selectedRoles(ids)
+        val chats=removed.flatMap { it.list("chats") }
+        val removingCurrent=role.str("id") in ids
+        // Chats, branches and message variants all live under their owning role.
+        val next=JSONObject()
+        for(key in library.keys())if(key!="roles")next.put(key,library.get(key))
+        next.put("roles",JSONArray(roles.filterNot { it.str("id") in ids }))
         replace(next)
-        old.delete()
-        screen = Screen.Library
-        lastFailure = ""
-        refresh()
+        cardTranslations.discard(ids)
+        screen=Screen.Library
+        chats.forEach { drafts.remove(it.str("id")) }
+        preview=JSONObject()
+        if(removingCurrent) {
+            selectBook("")
+            lastFailure=""
+            output=JSONObject()
+        }
+        val failed=withContext(Dispatchers.IO) {
+            ids.count { id -> avatar(id).let { it.exists() && !it.delete() } }
+        }
+        if(removingCurrent)refresh()
+        notice="已删除 "+removed.size+" 个角色和 "+chats.size+" 段对话"+
+            if(failed>0)"，有 "+failed+" 个头像未能清理" else ""
+    }
+
+    internal fun exportRoles(uri:Uri,ids:Set<String>) = task("导出失败：") {
+        val selected=selectedRoles(ids)
+        withContext(Dispatchers.IO) {
+            requireNotNull(app.contentResolver.openOutputStream(uri,"wt")).use {
+                writeRoleCards(it,selected,::avatar)
+            }
+        }
+        notice="已导出 "+selected.size+" 张角色卡"
+    }
+
+    internal fun removeChats(ids:Set<String>) = task {
+        val activeRemoved=chatId in ids
+        val next=withContext(Dispatchers.Default) {
+            val copy=library.copyJson()
+            var count=0
+            for(card in copy.list("roles")) {
+                val chats=card.list("chats")
+                val kept=chats.filterNot { it.str("id") in ids }
+                if(kept.size==chats.size)continue
+                count+=chats.size-kept.size
+                card.put("chats",JSONArray(kept))
+                if(kept.isEmpty()) {
+                    // The chat screen needs a current conversation even after removing the last one.
+                    card.newChat(settings.str("user"))
+                    card.current().put("hideFromRecent",true)
+                }
+            }
+            require(count>0 && count==ids.size) { "对话列表已变化，请重新选择" }
+            copy
+        }
+        replace(next)
+        ids.forEach { drafts.remove(it) }
+        preview=JSONObject()
+        if(activeRemoved) {
+            lastFailure=""
+            refresh()
+        }
+        notice="已删除 ${ids.size} 段对话"
+    }
+
+    internal fun exportChats(uri:Uri,ids:Set<String>) = task("导出失败：") {
+        withContext(Dispatchers.IO) {
+            val chats=roles.flatMap { card ->
+                card.list("chats").filter { it.str("id") in ids }.map { SavedChat(card,it) }
+            }
+            require(chats.isNotEmpty() && chats.size==ids.size) { "对话列表已变化，请重新选择" }
+            requireNotNull(app.contentResolver.openOutputStream(uri,"wt")).use {
+                writeChats(it,chats,settings.str("user"))
+            }
+        }
+        notice="已导出 ${ids.size} 段对话"
     }
 
     fun inspectModel(url:String,model:String,secret:String,clear:Boolean,listing:Boolean,api:CompletionApi=CompletionApi.from(settings))=task {
@@ -320,11 +485,11 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     fun modifyPreset(message:String="",edit:(JSONObject)->Unit) = updateLibrary(screen,message) {
         val cfg=it.getJSONObject("settings")
-        edit(requireNotNull(Presets.active(cfg)){"请先选择预设"})
+        edit(requireNotNull(Presets.active(cfg,it.list("roles").first().current())){"请先选择预设"})
     }
 
     fun openPanel() {
-        val initial=Presets.active(settings)
+        val initial=currentPreset
         if(initial==null) {
             screen=Screen.Preset
             notice="请先导入或新建对话补全预设"
@@ -360,15 +525,15 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         val value=session.draft ?: return
         if(!session.dirty || session.waiting || screen!=Screen.WebPanel)return
         task {
-            check(Presets.active(settings)===session.source){"当前预设已变更，请重新打开面板"}
+            check(currentPreset===session.source){"当前预设已变更，请重新打开面板"}
             val next=withContext(Dispatchers.Default) {
                 require(value.length<=8*1024*1024){"面板数据过大，无法保存"}
                 val copy=library.copyJson()
-                PresetPanel.apply(Presets.active(copy.getJSONObject("settings"))!!,JSONObject(value))
+                PresetPanel.apply(Presets.active(copy.getJSONObject("settings"),copy.list("roles").firstOrNull()?.current())!!,JSONObject(value))
                 copy
             }
             replace(next)
-            session.saved(value,Presets.active(settings)!!)
+            session.saved(value,currentPreset!!)
             notice="预设设置已保存"
             refresh()
         }
@@ -388,7 +553,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     internal fun exportBackup(uri:Uri,appearance:Appearance)=task {
         val parts=backupSelection
-        val prefs=PreferencesSnapshot(appearance.mode,appearance.palette,updates.automatic,appearance.nativeCards)
+        val prefs=PreferencesSnapshot(appearance.mode,appearance.palette,updates.automatic,appearance.nativeCards,appearance.readFromStart)
         withContext(Dispatchers.IO) {
             requireNotNull(app.contentResolver.openOutputStream(uri,"wt")).use {
                 Backup.write(it,library,parts,prefs,::avatar)
@@ -410,11 +575,13 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         if(Part.APP in parts) archive.preferences?.let {
             appearance.choose(it.mode,it.palette)
             appearance.enableNativeCards(it.nativeCards)
+            appearance.enableReadFromStart(it.readFromStart)
             updates.setAuto(it.automatic)
         }
         selectBook("")
         library=next
         output=rendered
+        if(Part.CARDS in parts)cardTranslations.discard(cardTranslations.tasks.map { it.id }.toSet())
         if(Part.AVATARS in parts)avatarVersion++
         if(Part.CHATS in parts)lastFailure=""
         networkStatus=""
@@ -424,16 +591,20 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         notice=if(changedUrl)"已恢复，接口已更换，请重新填写密钥" else "已恢复 ${parts.size} 类配置"
     }
 
-    fun export(uri:Uri) = task {
+    fun export(uri:Uri) {
+        if(exportKind=="role")exportRoles(uri,setOf(role.getString("id")))
+        else exportData(uri)
+    }
+
+    private fun exportData(uri:Uri) = task {
         val type=exportKind
         withContext(Dispatchers.IO) {
             val text=when(type) {
-                "preset" -> Presets.active(settings)!!.copyJson().apply {remove(BundledPreset.marker)}.toString(2)
-                "prompts" -> Presets.exportPrompts(Presets.active(settings)!!).toString(2)
-                "bias" -> Presets.bias(Presets.active(settings)!!).toString(2)
-                "presetRules" -> JSONArray(Presets.rules(Presets.active(settings)!!)).toString(2)
-                "chat" -> role.current().exportChat(settings.str("user"),role.name())
-                "role" -> role.cardFile().toString(2)
+                "preset" -> currentPreset!!.copyJson().apply {remove(BundledPreset.marker)}.toString(2)
+                "prompts" -> Presets.exportPrompts(currentPreset!!).toString(2)
+                "bias" -> Presets.bias(currentPreset!!).toString(2)
+                "presetRules" -> JSONArray(Presets.rules(currentPreset!!)).toString(2)
+                "chat" -> role.current().exportChat(settings.str("user"),role.name(),role.str("id"))
                 "world" -> WorldBooks.export(book()).toString(2)
                 else -> role.getJSONArray(type).toString(2)
             }
@@ -460,9 +631,20 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         } finally { bitmap.recycle() }
     }
 
-    fun importFile(uri:Uri,kind:String) = task {
+    private fun fileName(uri:Uri):String = runCatching {
+        app.contentResolver.query(uri,arrayOf("_display_name"),null,null,null)?.use {
+            if(it.moveToFirst())it.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+
+    fun importFile(uri:Uri,kind:String) = task("导入失败：") {
+        var archive:File?=null
         val data = withContext(Dispatchers.IO) {
-            requireNotNull(app.contentResolver.openInputStream(uri)).use { stream ->
+            requireNotNull(app.contentResolver.openInputStream(uri)).buffered().use { stream ->
+                if(kind=="auto" && stream.isZip()) {
+                    archive=Backup.cacheZip(stream,app.cacheDir)
+                    return@withContext null
+                }
                 val buffer = ByteArray(8192)
                 val out = ByteArrayOutputStream()
                 while (true) {
@@ -474,6 +656,52 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                 out.toByteArray()
             }
         }
+        if(data==null) {
+            val file=checkNotNull(archive)
+            try {
+                if(withContext(Dispatchers.IO) { ZipFile(file).use { it.getEntry("config.json")!=null } }) {
+                    val backup=withContext(Dispatchers.IO) { Backup.read(file) }
+                    cancelRestore()
+                    pendingBackup=backup
+                } else importLibraryFiles(file)
+            } finally {
+                if(pendingBackup?.file!=file)file.delete()
+            }
+            return@task
+        }
+        val type=if(kind=="auto")withContext(Dispatchers.IO) { detectImport(data,fileName(uri)) } else kind
+        if(kind=="auto" && type=="chat") {
+            importLibraryFiles(null,data)
+            return@task
+        }
+        if(type in listOf("world","globalWorld","chat","scripts","rules"))
+            require(roles.isNotEmpty()){"请先导入或新建角色"}
+        importData(uri,type,data,kind=="auto")
+    }
+
+    private suspend fun importLibraryFiles(file:File?,singleChat:ByteArray?=null) {
+        val batch=withContext(Dispatchers.Default) { LibraryImport(library) }
+        try {
+            withContext(Dispatchers.IO) {
+                if(file!=null)ZipFile(file).use { batch.read(it,::picture) }
+                else batch.chats.add(parseChat(checkNotNull(singleChat).decodeToString()))
+                batch.finish()
+            }
+            replace(batch.library)
+        } catch(e:Exception) {
+            withContext(NonCancellable+Dispatchers.IO) { batch.cards.forEach { avatar(it.getString("id")).delete() } }
+            throw e
+        }
+        selectBook("")
+        lastFailure=""
+        clearLibrarySearch()
+        tab=if(batch.chats.isEmpty())LibraryTab.ROLES else LibraryTab.RECENT
+        screen=if(file==null)Screen.Chat else Screen.Library
+        refresh()
+        notice=batch.summary()
+    }
+
+    private suspend fun importData(uri:Uri,kind:String,data:ByteArray,automatic:Boolean) {
         if(kind=="avatar") {
             withContext(Dispatchers.IO){picture(data,role)}
             avatarVersion++
@@ -481,7 +709,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         } else if(kind in listOf("prompts","presetRules","bias")) {
             val next=withContext(Dispatchers.Default) {
                 val copy=library.copyJson()
-                val p=requireNotNull(Presets.active(copy.getJSONObject("settings")))
+                val p=requireNotNull(Presets.active(copy.getJSONObject("settings"),copy.list("roles").firstOrNull()?.current())){"请先启用一个预设"}
                 val content=data.decodeToString().removePrefix("\uFEFF")
                 when(kind){
                     "prompts" -> Presets.mergePrompts(p,content)
@@ -505,20 +733,20 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             notice="导入成功"
         } else if(kind=="preset") {
             val next=withContext(Dispatchers.IO) {
-                val name=app.contentResolver.query(uri,arrayOf("_display_name"),null,null,null)?.use{
-                    if(it.moveToFirst()) it.getString(0) else null
-                } ?: "导入的预设"
+                val name=fileName(uri).ifBlank{"导入的预设"}
                 val preset=Presets.parse(data.decodeToString(),name)
                 val copy=library.copyJson()
                 val cfg=copy.getJSONObject("settings")
                 val presets=cfg.optJSONArray("presets") ?: JSONArray()
-                cfg.put("presets",presets.put(preset)).put("activePreset",presets.length()-1)
+                cfg.put("presets",presets.put(preset))
+                if(!automatic && screen==Screen.Preset)Presets.selectForChat(cfg,copy.list("roles").first().current(),presets.length()-1)
+                else cfg.put("activePreset",presets.length()-1)
                 copy
             }
             replace(next)
             refresh()
             presetTab=0
-            val p=Presets.active(settings)!!
+            val p=settings.list("presets").last()
             notice="已启用 "+p.str("name")+" · "+p.list("prompts").size+" 条提示词 · "+Presets.rules(p).size+" 条正则"
         } else if(kind=="chat") {
             val next=withContext(Dispatchers.Default) {
@@ -528,11 +756,10 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             lastFailure=""
             screen=Screen.Chat
             refresh()
+            notice="已为「${role.name()}」导入对话"
         } else if(kind=="world" || kind=="globalWorld") {
             val book=withContext(Dispatchers.IO) {
-                val name=app.contentResolver.query(uri,arrayOf("_display_name"),null,null,null)?.use{
-                    if(it.moveToFirst()) it.getString(0) else null
-                } ?: "导入的世界书"
+                val name=fileName(uri).ifBlank{"导入的世界书"}
                 val raw=data.decodeToString().removePrefix("\uFEFF").trim()
                 WorldBooks.newBook(if(raw.startsWith("["))JSONObject().put("entries",JSONArray(raw)) else JSONObject(raw),
                     name.substringBeforeLast('.'))
@@ -556,7 +783,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             items.forEach { target.put(it) }
             replace(next)
             refresh()
-            notice = "已导入 " + items.size + " 项" + if (kind=="scripts") "，脚本默认关闭" else ""
+            notice = "已为「${role.name()}」导入 ${items.size} " + if(kind=="scripts")"个脚本，默认关闭" else "条正则"
         }
     }
 
@@ -564,7 +791,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         val c=next.list("roles").first()
         val chat=c.current()
         val before=chat.getJSONObject("vars").copyJson()
-        val result=withContext(Dispatchers.Default) { engine.run(c,settings,event,index,button) }
+        val result=withContext(Dispatchers.Default) { engine.run(c,settings,event,index,button,collectHistory=event=="MESSAGE_SENT") }
         if(event!="manual") {
             val item=chat.rows().optJSONObject(chat.rows().length()-1)
             item?.put("varsBefore",before)?.put("varsAfter",chat.getJSONObject("vars").copyJson())
@@ -590,7 +817,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     fun showPreview() = task {
         preview = withContext(Dispatchers.Default) {
             val copy = role.copyJson()
-            val text=draft.trim().ifBlank { Presets.active(settings)?.str("send_if_empty").orEmpty() }
+            val text=draft.trim().ifBlank { currentPreset?.str("send_if_empty").orEmpty() }
             if (text.isNotBlank()) {
                 copy.current().getJSONArray("messages").put(JSONObject().put("role","user").put("content",text))
                 copy.put("scriptsOn",false)
@@ -600,46 +827,136 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         screen = Screen.Preview
     }
 
-    fun send(kind:Generation=Generation.SEND) {
-        val text=draft.trim().ifBlank { Presets.active(settings)?.str("send_if_empty").orEmpty() }
+    private suspend fun summarize(plan:Compression.Plan,key:String):String {
+        val call=Model.request(plan.config,key,plan.rows,transport)
+        pending=call
+        return withContext(Dispatchers.IO){Model.read(call){}}
+    }
+
+    // Work on a private copy: cancelling a multi-request rebuild keeps all previous memories.
+    fun compactChat(rebuild:Boolean) = task {
+        stopRequested=false
+        val prefs=Compression.options(settings,role.current())
+        require(prefs!=null && prefs.optBoolean("enabled")) { "请先开启压缩会话" }
+        require(prefs.str("model").isNotBlank() || settings.str("model").isNotBlank()) { "请先设置模型" }
+        val work=withContext(Dispatchers.Default){library.copyJson()}
+        val card=work.list("roles").first()
+        val chat=card.current()
+        if(rebuild)chat.remove("summary")
+        val target=chat.rows().length()-Compression.tail(settings,Presets.config(settings,chat),prefs)
+        val key=withContext(Dispatchers.IO){Vault.decrypt(settings.str("secret"))}
+        val prepared=withContext(Dispatchers.Default){engine.run(card,settings,collectHistory=true)}
+        var count=chat.rows().length()-(prepared.optJSONArray("compressionRows")?.length() ?: 0)
+        var calls=0
+        do {
+            val plan=withContext(Dispatchers.Default) {
+                Compression.plan(settings,card,prepared,force=true)
+            }
+            if(stopRequested)return@task
+            require(plan!=null && plan.count>count) { "没有可压缩的内容，请检查保留条数、消息长度及预设的聊天记录开关" }
+            if(calls==0) {
+                generating=true
+                summarizing=true
+                StreamingKeepAlive.start(app)
+            }
+            partial="正在整理记忆 · 第 ${count+1}–${plan.count} 条，共 $target 条"
+            val reply=summarize(plan,key)
+            if(stopRequested)return@task
+            withContext(Dispatchers.Default){Compression.store(settings,card,plan,reply)}
+            count=plan.count
+            calls++
+        } while(rebuild && count<target && !stopRequested)
+        if(stopRequested)return@task
+        val rendered=withContext(Dispatchers.Default){engine.run(card,settings)}
+        require(!rendered.optBoolean("overBudget")) { "摘要超出上下文，已保留原记忆" }
+        if(stopRequested)return@task
+        replace(work)
+        output=rendered
+        notice="已整理前 $count 条消息，共请求 $calls 次"
+    }
+
+    fun send(kind:Generation=Generation.SEND,resume:Boolean=false) {
+        val text=draft.trim().ifBlank { currentPreset?.str("send_if_empty").orEmpty() }
         if (kind==Generation.SEND && text.isEmpty()) return
         if (settings.str("model").isBlank()) { openPage(Screen.Model); return }
         task {
             generation=kind
+            stopRequested=false
             lastFailure=""
             val key=withContext(Dispatchers.IO) { Vault.decrypt(settings.str("secret")) }
-            val work=withContext(Dispatchers.Default){library.copyJson()}
+            var work=withContext(Dispatchers.Default){library.copyJson()}
             val c=work.list("roles").first()
             val chat=c.current()
             val previous=chat.rows().optJSONObject(chat.rows().length()-1)
             val oldVars=chat.getJSONObject("vars").copyJson()
             chat.prepare(kind)
-            val prepared=if(kind==Generation.SEND) {
+            val mode=when(kind){Generation.IMPERSONATE -> "impersonate";Generation.CONTINUE -> "continue";Generation.REGENERATE -> "regenerate";Generation.SWIPE -> "swipe";else -> "normal"}
+            var prepared=if(kind==Generation.SEND) {
                 chat.rows().put(JSONObject().put("role","user").put("content",text).put("time",System.currentTimeMillis()))
                 val result=applyEvent(work,"MESSAGE_SENT")
                 replace(work)
                 output=result
                 draft=""
                 result
-            } else withContext(Dispatchers.Default){engine.run(c,settings,mode=when(kind){Generation.IMPERSONATE -> "impersonate";Generation.CONTINUE -> "continue";Generation.REGENERATE -> "regenerate";Generation.SWIPE -> "swipe";else -> "normal"})}
+            } else withContext(Dispatchers.Default){engine.run(c,settings,mode=mode,collectHistory=kind!=Generation.IMPERSONATE)}
+            val plan=withContext(Dispatchers.Default) { Compression.plan(settings,c,prepared) }
+            prepared.remove("compressionRows")
+            if(stopRequested)return@task
+            if(plan!=null) {
+                generating=true
+                summarizing=true
+                StreamingKeepAlive.start(app)
+                try {
+                    val reply=summarize(plan,key)
+                    if(stopRequested)return@task
+                    val (candidate,rendered)=withContext(Dispatchers.Default) {
+                        val candidate=work.copyJson()
+                        val card=candidate.list("roles").first()
+                        Compression.store(settings,card,plan,reply)
+                        // Rebuild only the prompt. MESSAGE_SENT has already run once.
+                        candidate to engine.run(card,settings,mode=mode)
+                    }
+                    if(!rendered.optBoolean("overBudget")) {
+                        work=candidate
+                        prepared=rendered
+                    } else notice="摘要放不进上下文，本次使用原有历史"
+                } catch(e:CancellationException) { throw e }
+                catch(_:Exception) {
+                    if(stopRequested)return@task
+                    notice="压缩未成功，本次使用原有历史"
+                } finally { summarizing=false }
+            }
+            if(stopRequested)return@task
             val prompt=prepared.getJSONArray("prompt")
 
             check(prompt.length()>0){"没有可发送的内容，请检查预设的聊天记录和提示词开关"}
             check(!prepared.optBoolean("overBudget")){"上下文不足，请缩短提示词或增加上下文长度"}
-            val config=Presets.config(settings)
+            val config=Presets.config(settings,chat)
             if(kind==Generation.IMPERSONATE && config!==settings) config.put("n",1)
-            val call=withContext(Dispatchers.Default){Model.request(config,key,prompt,transport)}
-            pending=call
-            generating=true
-            StreamingKeepAlive.start(app)
-            val bodyOnly=ReplyBody.enabled(Presets.active(settings)) && kind!=Generation.IMPERSONATE
+            if(!generating) {
+                generating=true
+                StreamingKeepAlive.start(app)
+            }
+            val bodyOnly=ReplyBody.enabled(Presets.ruleSource(settings,chat)) && kind!=Generation.IMPERSONATE
             val answer=withContext(Dispatchers.IO) {
-                Model.readAll(call){ s ->
-                    val shown=if(bodyOnly)ReplyBody.extract(s,streaming=true) else s
-                    viewModelScope.launch { if (pending===call && generating) partial=shown }
+                val id=if(kind in setOf(Generation.SEND,Generation.RETRY) && config.optInt("n",1)==1)
+                    replyDrafts.key(c,chat,settings) else null
+                fun show(s:String) { partial=if(bodyOnly)ReplyBody.extract(s,streaming=true) else s }
+                if(id!=null) {
+                    val initial=if(resume)replyDrafts[id] else ""
+                    if(!resume && replyDrafts[id].isNotEmpty())replyDrafts.save(id,"")
+                    generateReply(config,key,prompt,transport,initial,{stopRequested},
+                        register={ pending=it },update=::show,save={replyDrafts.save(id,it)},
+                        wait={ ms->waitForConnection(app,ms,{stopRequested}) { recoveryStatus="网络已断开，等待恢复…" } },
+                        progress={ recoveryStatus=it })
+                } else {
+                    val call=Model.request(config,key,prompt,transport)
+                    pending=call
+                    if(stopRequested)throw CancellationException()
+                    Model.readAll(call){ show(it) }
                 }
             }
-            if(call.isCanceled()) return@task
+            if(stopRequested || pending?.isCanceled()==true)return@task
             if(kind==Generation.IMPERSONATE) {draft=answer.first().content;return@task}
             val updated=if(kind==Generation.SEND) withContext(Dispatchers.Default){work.copyJson()} else work
             val target=updated.list("roles").first().current()
@@ -674,9 +991,10 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             }
             replace(updated)
             output=result
+            completedReplies++
         }
     }
 
-    fun stop() { pending?.cancel() }
-    override fun onCleared() { stop(); cancelRestore() }
+    fun stop() { stopRequested=true;pending?.cancel() }
+    override fun onCleared() { stop(); cancelRestore(); chubPreviews.close();cardTranslations.close() }
 }

@@ -45,8 +45,13 @@ object Tokens {
         }
         val mode=PromptProcessing.mode(cfg)
         val indices=(0 until history.length()).map(history::getInt)
+        fun positions(name:String)=out.optJSONArray(name)?.let { a->(0 until a.length()).map(a::getInt) }.orEmpty()
+        val pinned=positions("pinnedIndices").toSet()
+        val recall=positions("recallIndices")
+        // Lose optional excerpts first. Keep the latest turn even when a pin is very long.
+        val droppable=recall+indices.dropLast(1).filterNot { it in pinned }+pinned.filterNot { it==indices.lastOrNull() }
         fun prepare(drop:Int):Pair<List<JSONObject>,Int> {
-            val skipped=indices.take(drop).toHashSet()
+            val skipped=droppable.take(drop).toHashSet()
             val selected=rows.filterIndexed {i,_->i !in skipped}
             val processed=PromptProcessing.process(selected,mode,cfg.str("user"),character)
             if(textApi) return processed to count(CompletionApi.textPrompt(processed))
@@ -57,9 +62,9 @@ object Tokens {
         // Trim only complete history messages, then count the final wire format.
         var trimmed=0
         var result=prepare(0)
-        if(max>0 && result.second>capacity && indices.size>1) {
+        if(max>0 && result.second>capacity && droppable.isNotEmpty()) {
             var low=1
-            var high=indices.lastIndex
+            var high=droppable.size
             while(low<high) {
                 val mid=(low+high)/2
                 if(prepare(mid).second>capacity)low=mid+1 else high=mid
@@ -67,10 +72,15 @@ object Tokens {
             trimmed=low
             result=prepare(trimmed)
         }
-        for(i in indices.drop(trimmed))add("chatHistory",tokens[i])
+        val skipped=droppable.take(trimmed).toSet()
+        for(i in indices)if(i !in skipped)add("chatHistory",tokens[i])
+        val recalled=recall.count { it !in skipped }
+        val omitted=pinned.count { it in skipped }
+        if(omitted>0)out.put("notice",listOf(out.str("notice"),"上下文不足，已略过 $omitted 条永久记忆").filter(String::isNotEmpty).joinToString("\n"))
+        out.put("recalled",recalled).put("pinned",pinned.size-omitted)
         out.put("tokenCounts",counts)
         out.put("prompt",JSONArray(result.first)).put("tokenCount",result.second)
-            .put("trimmed",trimmed).put("estimate",approx).put("overBudget",max>0 && result.second>capacity)
+            .put("trimmed",indices.count { it in skipped }).put("estimate",approx).put("overBudget",max>0 && result.second>capacity)
             .put("budget",capacity)
     }
 

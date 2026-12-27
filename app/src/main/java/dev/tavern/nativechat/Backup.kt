@@ -7,7 +7,7 @@ import java.io.*
 import java.util.zip.*
 
 internal enum class Part(val title:String) {
-    APP("外观和更新偏好"), MODEL("模型、用户与对话参数"), PRESETS("预设及预设正则"),
+    APP("外观、阅读和更新偏好"), MODEL("模型、用户与对话参数"), PRESETS("预设及预设正则"),
     BOOKS("全局、独立世界书和扫描设置"), CARDS("角色卡、收藏和卡内世界书"),
     AVATARS("角色头像"), RULES("角色正则"), SCRIPTS("酒馆助手脚本"), CHATS("聊天、候选、记忆和变量")
 }
@@ -15,7 +15,7 @@ internal enum class Part(val title:String) {
 private val settingKeys = mapOf(
     Part.MODEL to listOf("url","model","api",PromptProcessing.key,"user","persona","system","temperature",
         "top_p","max_tokens","limit","stream"),
-    Part.PRESETS to listOf("presets","activePreset"),
+    Part.PRESETS to listOf("presets","activePreset","ruleOptions","compression"),
     Part.BOOKS to listOf("worldBooks","wi","scanDepth","recursive")
 )
 private val cardKeys = mapOf(
@@ -34,7 +34,8 @@ private fun copyFields(from:JSONObject,to:JSONObject,keys:List<String>) {
     for(key in keys) if(from.has(key)) to.put(key,from.get(key)) else to.remove(key)
 }
 
-internal data class PreferencesSnapshot(val mode:NightMode,val palette:Palette,val automatic:Boolean,val nativeCards:Boolean=false)
+internal data class PreferencesSnapshot(val mode:NightMode,val palette:Palette,val automatic:Boolean,
+    val nativeCards:Boolean=false,val readFromStart:Boolean=true)
 
 internal class Backup private constructor(
     val data:JSONObject, val parts:Set<Part>, val file:File
@@ -42,7 +43,8 @@ internal class Backup private constructor(
     val roles=data.records("roles")
     val settings=data.getJSONObject("settings")
     val preferences=if(Part.APP in parts) data.getJSONObject("appearance").let {
-        PreferencesSnapshot(NightMode.valueOf(it.getString("mode")),Palette.valueOf(it.getString("palette")),it.getBoolean("auto"),it.optBoolean("nativeCards"))
+        PreferencesSnapshot(NightMode.valueOf(it.getString("mode")),Palette.valueOf(it.getString("palette")),
+            it.getBoolean("auto"),it.optBoolean("nativeCards"),it.optBoolean("readFromStart",true))
     } else null
 
     fun summary(part:Part):String=when(part) {
@@ -178,7 +180,8 @@ internal class Backup private constructor(
             val json=JSONObject().put("format","ditan-backup").put("schema",1).put("created",System.currentTimeMillis())
                 .put("parts",JSONArray(parts.map{it.name})).put("settings",settings).put("roles",roles)
             if(Part.APP in parts)json.put("appearance",JSONObject().put("mode",prefs.mode.name)
-                .put("palette",prefs.palette.name).put("auto",prefs.automatic).put("nativeCards",prefs.nativeCards))
+                .put("palette",prefs.palette.name).put("auto",prefs.automatic).put("nativeCards",prefs.nativeCards)
+                .put("readFromStart",prefs.readFromStart))
             val bytes=json.toString().encodeToByteArray()
             require(bytes.size<=maxJson){"备份数据过大，请分批导出"}
             val images=roles.objects().filter{it.optBoolean("avatar")}
@@ -196,16 +199,10 @@ internal class Backup private constructor(
             }
         }
 
-        private fun readEntry(zip:ZipFile,name:String,limit:Int):ByteArray {
-            val entry=requireNotNull(zip.getEntry(name)){"备份缺少必要文件"}
-            require(entry.size in 1..limit.toLong()){"备份内容大小异常"}
-            val bytes=ByteArray(entry.size.toInt())
-            DataInputStream(zip.getInputStream(entry)).use { it.readFully(bytes);require(it.read()==-1) }
-            require(CRC32().apply{update(bytes)}.value==entry.crc){"备份内容损坏"}
-            return bytes
-        }
+        private fun readEntry(zip:ZipFile,name:String,limit:Int):ByteArray =
+            zip.readChecked(requireNotNull(zip.getEntry(name)){"备份缺少必要文件"},limit)
 
-        fun read(input:InputStream,cache:File):Backup {
+        internal fun cacheZip(input:InputStream,cache:File):File {
             val file=File.createTempFile("ditan-",".zip",cache)
             try {
                 file.outputStream().use { out ->
@@ -215,10 +212,21 @@ internal class Backup private constructor(
                         val n=input.read(buf)
                         if(n<0)break
                         total+=n
-                        require(total<=maxFile){"备份文件超过 512 MB"}
+                        require(total<=maxFile){"压缩包超过 512 MB"}
                         out.write(buf,0,n)
                     }
                 }
+                return file
+            } catch(e:Exception) {
+                file.delete()
+                throw e
+            }
+        }
+
+        fun read(input:InputStream,cache:File):Backup = read(cacheZip(input,cache))
+
+        internal fun read(file:File):Backup {
+            try {
                 return ZipFile(file).use { zip ->
                     val data=JSONObject(readEntry(zip,"config.json",maxJson).decodeToString())
                     require(data.str("format")=="ditan-backup" && data.optInt("schema")==1){"无法识别备份版本"}

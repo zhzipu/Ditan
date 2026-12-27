@@ -8,10 +8,10 @@ internal class CardSession(
     private val engine:Engine, private val role:JSONObject,
     private val settings:JSONObject, private val rows:List<JSONObject>
 ) {
-    private val preset by lazy { Presets.active(settings) }
+    private val preset by lazy { Presets.ruleSource(settings,role.current()) }
     private val bodyOnly by lazy { ReplyBody.enabled(preset) }
     private val cache=LinkedHashMap<Int,List<CardBlock>?>(24,.75f,true)
-    private val local by lazy { if(role.optBoolean("rulesOn",true)) role.list("rules") else emptyList() }
+    private val local by lazy { Presets.roleRules(settings,role) }
     private val moon by lazy {
         local.any { it.str("replaceString").contains("xh-wrap") && it.str("findRegex").contains("<时间天气>") }
     }

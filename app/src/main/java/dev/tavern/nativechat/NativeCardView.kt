@@ -12,6 +12,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -157,9 +158,11 @@ private fun CardStatus(fields:Map<String,String>) {
 
 @Composable
 private fun CardPicture(image:CardBlock.Picture) {
+    val context=LocalContext.current
+    val request=remember(context,image.url){chatImageRequest(context,image.url)}
     var viewing by remember(image){mutableStateOf(false)}
     var failed by remember(image){mutableStateOf(false)}
-    AsyncImage(model=image.url,contentDescription=image.label,contentScale=ContentScale.Fit,
+    AsyncImage(model=request,contentDescription=image.label,contentScale=ContentScale.Fit,
         modifier=Modifier.fillMaxWidth().heightIn(min=84.dp,max=420.dp).clip(soft).background(Mist)
             .clickable(enabled=!failed){viewing=true},
         onError={failed=true},onSuccess={failed=false})

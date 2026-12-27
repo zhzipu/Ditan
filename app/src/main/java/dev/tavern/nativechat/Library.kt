@@ -3,6 +3,8 @@ package dev.tavern.nativechat
 import androidx.compose.ui.res.stringResource
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +27,8 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -131,7 +136,6 @@ internal data class LibraryRow(val roleIndex:Int, val chatIndex:Int, val chat:JS
 internal fun libraryRows(roles:List<JSONObject>, settings:JSONObject, tab:LibraryTab,
                          filter:LibraryFilter, query:String):List<LibraryRow> {
     val keyword=query.trim()
-    val bodyOnly=keyword.isNotEmpty() && ReplyBody.enabled(Presets.active(settings))
     val rows=mutableListOf<LibraryRow>()
     for((i,role) in roles.withIndex()) {
         if((tab==LibraryTab.FAVORITES || filter==LibraryFilter.FAVORITES) && !role.optBoolean("favorite")) continue
@@ -145,7 +149,8 @@ internal fun libraryRows(roles:List<JSONObject>, settings:JSONObject, tab:Librar
             profile.str("creator").contains(keyword,true) ||
             (tags!=null && (0 until tags.length()).any { tags.optString(it).contains(keyword,true) })
         for((j,chat) in chats.withIndex()) {
-            val match=if(roleMatches) null else chat.findMatch(keyword,bodyOnly) ?: continue
+            if(tab==LibraryTab.RECENT && chat.optBoolean("hideFromRecent"))continue
+            val match=if(roleMatches) null else chat.findMatch(keyword,ReplyBody.enabled(Presets.ruleSource(settings,chat))) ?: continue
             rows.add(LibraryRow(i,j,chat,match))
             if(tab!=LibraryTab.RECENT) break
         }
@@ -208,11 +213,64 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
         })
 }
 
+@Composable
+private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<LibraryRow>,change:(Set<String>)->Unit) {
+    var deleting by remember { mutableStateOf(false) }
+    val recent=vm.tab==LibraryTab.RECENT
+    val roles=vm.roles
+    val single=selected.size==1
+    val contract=remember(single,recent) {
+        ActivityResultContracts.CreateDocument(when {
+            !single -> "application/zip"
+            recent -> "application/octet-stream"
+            else -> "application/json"
+        })
+    }
+    val save=rememberLauncherForActivityResult(contract) { uri ->
+        if(uri!=null) {
+            if(recent)vm.exportChats(uri,selected) else vm.exportRoles(uri,selected)
+        }
+    }
+    val ids=remember(visible,recent) { visible.map {
+        (if(recent)it.chat else roles[it.roleIndex]).getString("id")
+    }.toSet() }
+    val enabled=!vm.busy && ids.containsAll(selected)
+    val all=ids==selected
+    Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=10.dp),
+        verticalAlignment=Alignment.CenterVertically) {
+        Action(I.Close,"退出多选",!vm.busy){change(emptySet())}
+        Text("已选 ${selected.size}",Modifier.weight(1f),fontSize=18.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+        TextButton({change(if(all)emptySet() else ids)},
+            enabled=enabled && visible.isNotEmpty()) { Text(if(all)"取消全选" else "全选") }
+        TextButton({
+            val name=when {
+                !single && recent -> "对话历史-${selected.size}段.zip"
+                !single -> "角色卡-${selected.size}张.zip"
+                recent -> visible.first { it.chat.str("id") in selected }.let { SavedChat(roles[it.roleIndex],it.chat).fileName() }
+                else -> roles.first { it.str("id") in selected }.cardFileName()
+            }
+            save.launch(name)
+        },enabled=enabled) { Text("导出") }
+        TextButton({deleting=true},enabled=enabled) { Text("删除",color=MaterialTheme.colorScheme.error) }
+    }
+    if(deleting && recent) {
+        Confirm("删除 ${selected.size} 段对话？","所选对话及其消息将永久删除，角色卡和未选中的对话会保留。此操作无法撤销。",
+            {deleting=false}) { vm.removeChats(selected);change(emptySet()) }
+    } else if(deleting) {
+        val targets=roles.filter { it.str("id") in selected }
+        val count=targets.sumOf { it.getJSONArray("chats").length() }
+        val names=targets.take(3).joinToString("、") { it.name().take(24) }+
+            if(targets.size>3)"等" else ""
+        Confirm("删除 ${targets.size} 个角色？",
+            "将删除${names}，以及这些角色的全部 ${count} 段对话（含分支）、头像和角色插件。此操作无法撤销。\n\n导出的角色卡不含聊天记录。如需保留对话，请先在设置中备份。",
+            {deleting=false}) { vm.removeRoles(selected);change(emptySet()) }
+    }
+}
+
 @Composable fun Library(vm:Tavern,pick:(String)->Unit) {
-    var adding by remember {mutableStateOf(false)}
     val roles=vm.roles
     val settings=vm.settings
-    val bodyOnly=remember(settings){ReplyBody.enabled(Presets.active(settings))}
+    fun bodyOnly(chat:JSONObject)=ReplyBody.enabled(Presets.ruleSource(settings,chat))
     val tab=vm.tab
     val recent=tab==LibraryTab.RECENT
     val filter=vm.libraryFilter
@@ -220,6 +278,13 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
     val searching=keyword.isNotEmpty() || filter!=LibraryFilter.ALL
     val state=rememberLazyListState()
     val focus=LocalFocusManager.current
+    var selection by rememberSaveable(tab,filter,keyword) { mutableStateOf(emptySet<String>()) }
+    val selecting=tab!=LibraryTab.FAVORITES && selection.isNotEmpty()
+    val lastRole=if(recent && !searching && !selecting)roles.indexOfFirst { !it.current().optBoolean("hideFromRecent") } else -1
+    fun toggle(id:String) {
+        focus.clearFocus()
+        selection=if(id in selection)selection-id else selection+id
+    }
     // A new query or library snapshot invalidates the previous results and their indices.
     val all=key(roles,settings,tab,filter,keyword) {
         if(keyword.isEmpty()) remember { libraryRows(roles,settings,tab,filter,keyword) }
@@ -229,23 +294,22 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
     }
     LaunchedEffect(tab,filter,keyword) { state.scrollToItem(0) }
     BackHandler(searching) { focus.clearFocus();vm.clearLibrarySearch() }
+    BackHandler(selecting) { if(!vm.busy)selection=emptySet() }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(20.dp,12.dp,14.dp,10.dp),verticalAlignment=Alignment.CenterVertically) {
+        if(selecting) {
+            LibrarySelectionBar(vm,selection,all.orEmpty()) { selection=it }
+        } else Row(Modifier.padding(20.dp,12.dp,14.dp,10.dp),verticalAlignment=Alignment.CenterVertically) {
             Text(stringResource(R.string.app_name),fontSize=27.sp,fontWeight=FontWeight.Bold,letterSpacing=1.sp,modifier=Modifier.weight(1f))
             Action(I.Tune,"设置",!vm.busy){vm.openPage(Screen.Model)}
-            Box {
-                FilledIconButton(onClick={adding=true},enabled=!vm.busy) { Icon(I.Add,"添加角色") }
-                DropdownMenu(adding,{adding=false}) {
-                    MenuLine("导入角色卡",I.FileOpen){adding=false;pick("role")}
-                    MenuLine("新建角色",I.PersonAdd){adding=false;vm.openPage(Screen.Profile)}
-                }
-            }
+            FilledIconButton(onClick={pick("auto")},enabled=!vm.busy) { Icon(I.Add,"导入文件") }
         }
+        if(!selecting)TranslationTasks(vm.cardTranslations) { vm.openTranslationProfile(it.id) }
         LazyColumn(Modifier.fillMaxSize(),state=state,contentPadding=PaddingValues(bottom=32.dp)) {
-            if(recent && roles.isNotEmpty() && !searching) item {
-                val first=roles.first()
+            if(lastRole>=0) item {
+                val first=roles[lastRole]
                 Box(Modifier.padding(horizontal=20.dp,vertical=8.dp).fillMaxWidth().height(172.dp).clip(Rounded)
-                    .clickable(enabled=!vm.busy){vm.select(0)}) {
+                    .combinedClickable(enabled=!vm.busy,onClick={vm.select(lastRole)},
+                        onLongClickLabel="多选对话",onLongClick={toggle(first.current().getString("id"))})) {
                     Coast(Modifier.matchParentSize())
                     Column(Modifier.padding(21.dp,18.dp).fillMaxHeight().fillMaxWidth(.63f),verticalArrangement=Arrangement.SpaceBetween) {
                         Row(verticalAlignment=Alignment.CenterVertically) {
@@ -254,7 +318,7 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
                         }
                         Column {
                             Text(first.name(),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis)
-                            Text(chatText(first.current().snippet(bodyOnly), LocalAppearance.current.palette.night, dark=true),fontSize=13.sp,lineHeight=20.sp,color=Color(0xffe0e4e6),maxLines=2,overflow=TextOverflow.Ellipsis)
+                            Text(chatText(first.current().snippet(bodyOnly(first.current())), LocalAppearance.current.palette.night, dark=true),fontSize=13.sp,lineHeight=20.sp,color=Color(0xffe0e4e6),maxLines=2,overflow=TextOverflow.Ellipsis)
                         }
                         Row(verticalAlignment=Alignment.CenterVertically) {
                             Text("继续对话  ",color=Color.White,fontSize=14.sp,fontWeight=FontWeight.Medium)
@@ -263,7 +327,7 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
                     }
                 }
             }
-            stickyHeader(key="library-controls") {
+            if(!selecting)stickyHeader(key="library-controls") {
                 Column(Modifier.background(Paper).padding(bottom=6.dp)) {
                     Row(Modifier.padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically) {
                         Row(Modifier.selectableGroup()) {
@@ -281,7 +345,16 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
                         if(searching) {
                             TextButton({focus.clearFocus();vm.clearLibrarySearch()}) { Text("重置") }
                         } else {
-                            TextButton({pick("role")},enabled=!vm.busy){ Icon(I.FileDownload,null,Modifier.size(17.dp));Text(" 导入") }
+                            Box {
+                                var expanded by remember(tab) { mutableStateOf(false) }
+                                IconButton(onClick={expanded=true},enabled=!vm.busy) {
+                                    Icon(I.PersonAdd,"新建角色",tint=if(vm.busy)Muted else Pine)
+                                }
+                                DropdownMenu(expanded,{expanded=false}) {
+                                    MenuLine("新建",I.PersonAdd){expanded=false;vm.openPage(Screen.Profile)}
+                                    MenuLine("获取",I.Explore){expanded=false;vm.openPage(Screen.Chub)}
+                                }
+                            }
                         }
                     }
                     LibrarySearch(vm)
@@ -291,7 +364,15 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
             items(all.orEmpty(),key={it.chat.str("id")}) { row ->
                 val (i,j,chat,match)=row
                 val role=roles[i]
-                Row(Modifier.fillMaxWidth().clickable(enabled=!vm.busy){vm.select(i,j)}.padding(21.dp,13.dp),verticalAlignment=Alignment.CenterVertically) {
+                val id=(if(recent)chat else role).getString("id")
+                val checked=selecting && id in selection
+                val click=if(tab!=LibraryTab.FAVORITES)Modifier.combinedClickable(enabled=!vm.busy,
+                    onLongClickLabel=if(recent)"多选对话" else "多选角色",onLongClick={toggle(id)},
+                    onClick={if(selecting)toggle(id) else vm.select(i,j)})
+                else Modifier.clickable(enabled=!vm.busy){vm.select(i,j)}
+                Row(Modifier.fillMaxWidth().background(if(checked)Mist else Color.Transparent)
+                    .then(click).then(if(selecting)Modifier.semantics { selected=checked } else Modifier)
+                    .padding(21.dp,13.dp),verticalAlignment=Alignment.CenterVertically) {
                     Portrait(vm,role,52)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
@@ -302,13 +383,20 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
                         }
                         val summary=when {
                             match!=null && match!=title -> match
-                            recent -> chat.snippet(bodyOnly)
-                            else -> "${role.list("chats").size} 段对话  ·  ${role.worldCount(settings)} 条世界书 · ${role.list("rules").size} 条正则"
+                            recent -> chat.snippet(bodyOnly(chat))
+                            else -> {
+                                val count=role.list("chats").count { !it.optBoolean("hideFromRecent") }
+                                "$count 段对话  ·  ${role.worldCount(settings)} 条世界书 · ${role.list("rules").size} 条正则"
+                            }
                         }
                         Text(chatText(summary),
                             fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=Muted)
                     }
-                    if(!recent) {
+                    if(selecting) {
+                        Box(Modifier.size(48.dp),contentAlignment=Alignment.Center) {
+                            Icon(if(checked)I.CheckBox else I.CheckBoxOutlineBlank,null,tint=if(checked)Pine else Muted)
+                        }
+                    } else if(!recent) {
                         val fav=role.optBoolean("favorite")
                         IconButton(onClick={vm.change { it.list("roles")[i].put("favorite",!fav) }},enabled=!vm.busy) {
                             Icon(if(fav) I.Star else I.StarBorder,if(fav)"取消收藏" else "收藏",tint=if(fav)Color(0xffcd893d) else Muted)
@@ -320,10 +408,11 @@ private fun JSONObject.findMatch(keyword:String,bodyOnly:Boolean):String? {
                 Note(when {
                     searching -> "没有匹配的结果，试试其他关键词或重置筛选"
                     tab==LibraryTab.FAVORITES -> "在「角色」页点星标即可收藏"
-                    else -> "点右上角的加号新建角色"
+                    recent && roles.isNotEmpty() -> "暂无最近对话，去「角色」页开始聊天"
+                    else -> "点右上角的加号导入角色卡，或点人像加号新建或获取角色"
                 })
             }}
-            if(vm.settings.str("model").isBlank() && !searching) item {
+            if(vm.settings.str("model").isBlank() && !searching && !selecting) item {
                 Surface(onClick={vm.openPage(Screen.Model)},modifier=Modifier.padding(20.dp,16.dp),enabled=!vm.busy,shape=Rounded,color=Mist) {
                     Row(Modifier.fillMaxWidth().padding(17.dp),verticalAlignment=Alignment.CenterVertically) {
                         Icon(I.Cable,null,tint=Pine)

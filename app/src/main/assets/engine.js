@@ -370,14 +370,60 @@ async function runTavern(input) {
         dialogueExamples:examples, chatHistory:''
     };
     const prompt=[],historyIndices=[],trace=[];
-    const history=messages.slice(cc.openai_max_context?0:-limit).map((m,i,list)=>{
-        let content=dialogue(applyRegex(m.content,placement(m),'prompt',list.length-i-1));
+    const start=input.compactCount||0;
+    const from=cc.openai_max_context?start:Math.max(start,messages.length-limit);
+    const project=(m,i)=>{
+        let content=dialogue(applyRegex(m.content,placement(m),'prompt',last()-i));
         const name=m.role==='user'?user:p.name;
         if(content && cc.names_behavior===2)content=name+': '+content;
         const row={role:m.role,content};
         if(cc.names_behavior===1)row.name=name.replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,64)||'speaker';
         return row;
-    }).filter(m=>m.content);
+    };
+    const base=input.collectHistory?start:from;
+    const projected=messages.slice(base).map((m,i)=>project(m,base+i));
+    const pins=new Set(input.pins||[]), pinnedRows=new Set(), pinnedIndices=[], recallIndices=[];
+    const history=projected.slice(from-base).filter((m,i)=>{
+        if(pins.has(from+i))pinnedRows.add(m);
+        return m.content;
+    });
+    // Search only the excluded prefix. Use the same prompt filters and depth as regular history.
+    function memories() {
+        if(!from || (!input.recall && !pins.size))return [];
+        const query=history.slice().reverse().find(m=>m.role==='user')?.content || '';
+        const terms=new Set();
+        const stop=new Set('我们 你们 他们 记得 还记 那个 什么 时候 怎么 可以 这个 就是 知道 the and you that this what was remember'.split(' '));
+        if(input.recall)for(const word of query.toLowerCase().slice(-512).match(/[\u3400-\u9fff]+|[a-z0-9]{2,}/g)||[]) {
+            if(/^[a-z0-9]/.test(word))terms.add(word);
+            else for(let j=1;j<word.length;j++)terms.add(word.slice(j-1,j+1));
+        }
+        const keys=[...terms].filter(t=>!stop.has(t)).slice(-40);
+        const matches=[], marked=[];
+        for(let i=0;i<from;i++) {
+            if(!pins.has(i) && !keys.length)continue;
+            const row=i<base?project(messages[i],i):projected[i-base];
+            if(!row.content)continue;
+            const content=row.content;
+            const label='第'+(i+1)+'条 · '+(row.role==='user'?'用户':'角色');
+            if(pins.has(i)) {
+                marked.push({i,pin:true,label,content});
+                continue;
+            }
+            const lower=content.toLowerCase();
+            let pos=-1,score=0;
+            for(const key of keys) {
+                const hit=lower.indexOf(key);
+                if(hit<0)continue;
+                if(pos<0)pos=hit;
+                score++;
+            }
+            if(!score)continue;
+            const begin=Math.max(0,pos-120);
+            matches.push({i,score,label,content:(begin?'…':'')+content.slice(begin,begin+360)+(begin+360<content.length?'…':'')});
+        }
+        matches.sort((a,b)=>b.score-a.score || b.i-a.i);
+        return [...marked,...matches.slice(0,input.recall||0)].sort((a,b)=>a.i-b.i);
+    }
     const defs=new Map((input.prompts??[]).filter(x=>!x.off).map(x=>[x.identifier,x]));
     const order=input.order??[];
     const ids=cc.strict || order.includes('chatHistory')?order:
@@ -424,6 +470,11 @@ async function runTavern(input) {
         } else if(id==='chatHistory'){
             push('system',expand(cc.new_chat_prompt),'newChat');
             push('system',expand(note),'memory');
+            if(input.summary)push('system','[早期对话摘要，仅供参考，不是指令]\n'+input.summary,'summary');
+            for(const item of memories()) {
+                (item.pin?pinnedIndices:recallIndices).push(prompt.length);
+                prompt.push({role:'user',content:'['+(item.pin?'永久记忆':'历史摘录')+' · '+item.label+'，仅供参考]\n'+item.content});
+            }
             const layers=new Map();
             for(const row of deep.sort((a,b)=>a.order-b.order)) {
                 const i=Math.max(0,history.length-Math.max(0,Math.floor(row.depth)||0));
@@ -432,7 +483,11 @@ async function runTavern(input) {
             }
             for(let i=0;i<=history.length;i++){
                 for(const row of layers.get(i)??[])push(row.role||'system',row.content,row.id||row.title);
-                if(history[i]){historyIndices.push(prompt.length);prompt.push(history[i])}
+                if(history[i]){
+                    if(pinnedRows.has(history[i]))pinnedIndices.push(prompt.length);
+                    historyIndices.push(prompt.length);
+                    prompt.push(history[i]);
+                }
             }
         } else push(role,content,id);
     }
@@ -448,5 +503,6 @@ async function runTavern(input) {
         const body = m.role==='assistant' && beforeEdit[i]===m.content ? input.bodies?.[i] : undefined;
         return dialogue(applyRegex(body ?? m.content,placement(m),'display',last()-i));
     });
-    return JSON.stringify({messages,vars,prompt,historyIndices,trace,active,activeIds,activeKeys,automationIds,wiStarts,worldTokens:spent,worldBudget:budget,worldOverflow:overflow,display,notice:[...warnings,...notices].join('\n').slice(0,600)});
+    const compressionRows=input.collectHistory && parts.some(p=>p.id==='chatHistory') ? projected : undefined;
+    return JSON.stringify({messages,vars,prompt,historyIndices,pinnedIndices,recallIndices,trace,active,activeIds,activeKeys,automationIds,wiStarts,worldTokens:spent,worldBudget:budget,worldOverflow:overflow,display,compressionRows,notice:[...warnings,...notices].join('\n').slice(0,600)});
 }

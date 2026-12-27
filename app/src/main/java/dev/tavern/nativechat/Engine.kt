@@ -16,9 +16,10 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
     internal fun displayCard(args:JSONObject):String =
         invokeEngine(args.put("event","CARD_DISPLAY")).getString("result")
 
-    fun run(role: JSONObject, config: JSONObject, event: String = "", index: Int = -1, button: String = "", mode:String="normal"): JSONObject {
-        val settings=Presets.config(config)
+    fun run(role: JSONObject, config: JSONObject, event: String = "", index: Int = -1, button: String = "", mode:String="normal",
+            collectHistory:Boolean=false): JSONObject {
         val chat=role.current()
+        val settings=Presets.config(config,chat)
         val original=chat.list("messages")
         val clean=org.json.JSONArray()
         for(row in original) clean.put(JSONObject().put("role",row.str("role")).put("content",row.str("content")))
@@ -45,8 +46,9 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
         for (key in listOf("rules","scripts")) {
             args.put(key, role.getJSONArray(key)).put(key+"On", role.optBoolean(key+"On", true))
         }
-        val preset=Presets.active(config)
-        val bodyOnly=event!="REGEX_TEST" && ReplyBody.enabled(preset)
+        val preset=Presets.active(config,chat)
+        val source=Presets.ruleSource(config,chat)
+        val bodyOnly=event!="REGEX_TEST" && ReplyBody.enabled(source)
         if(bodyOnly){
             val bodies=JSONObject()
             original.forEachIndexed{i,row->
@@ -62,11 +64,20 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
             val vars=preset.optJSONObject("_panelVars")
             args.put("presetVars",vars?.optJSONObject("preset") ?: preset.optJSONObject("extensions")
                 ?.optJSONObject("tavern_helper")?.optJSONObject("variables")).put("globalVars",vars?.optJSONObject("global"))
-            if(preset.optBoolean("_rulesOn",true)) {
-                val rules=Presets.rules(preset).filterNot{it.optBoolean("disabled")}
-                val combined=rules+if(role.optBoolean("rulesOn",true)) role.list("rules") else emptyList()
-                args.put("rules",org.json.JSONArray(combined)).put("rulesOn",true)
-            }
+        }
+        if(event!="REGEX_TEST") {
+            val shared=source?.takeIf{it.optBoolean("_rulesOn",true)}?.let(Presets::rules).orEmpty()
+            val combined=(shared+Presets.roleRules(config,role)).filterNot{it.optBoolean("disabled")}
+            args.put("rules",org.json.JSONArray(combined)).put("rulesOn",combined.isNotEmpty())
+        }
+        if(Compression.enabled(config,chat) && event!="REGEX_TEST") {
+            val prefs=Compression.options(config,chat)!!
+            val memory=Compression.valid(config,role)
+            val pins=original.indices.filter { original[it].optBoolean("pinned") }
+            if(prefs.optBoolean("pins",true))args.put("pins",org.json.JSONArray(pins))
+            if(Compression.mode(prefs)=="recall")args.put("recall",prefs.optInt("recall",3).coerceIn(1,8))
+            args.put("compactCount",memory?.optInt("count") ?: 0).put("summary",memory?.let { Compression.render(it,prefs) })
+                .put("collectHistory",collectHistory)
         }
         val out = invokeEngine(args)
         if(bodyOnly) {
@@ -94,7 +105,7 @@ class Engine(private val code: String,private val evaluateOnHost:((ByteArray)->B
             val modeId=PromptProcessing.mode(settings)
             val api=CompletionApi.from(settings)
             out.put(PromptProcessing.key,modeId).put("api",api.id)
-            if(preset!=null || modeId.isNotEmpty() || api==CompletionApi.TEXT)
+            if(preset!=null || modeId.isNotEmpty() || api==CompletionApi.TEXT || args.has("compactCount"))
                 Tokens.budget(out,settings,role.name())
         }
         return out

@@ -23,7 +23,7 @@ fun JSONObject.newChat(user: String, greeting: Int=0) {
     if (first.isNotBlank()) rows.put(JSONObject().put("role", "assistant").put("content", first))
     val chat = JSONObject().put("id", UUID.randomUUID().toString())
         .put("time", System.currentTimeMillis()).put("messages", rows).put("vars", JSONObject())
-    put("chats", JSONArray(listOf(chat) + list("chats")))
+    put("chats", JSONArray(listOf(chat) + list("chats").filterNot { it.optBoolean("hideFromRecent") }))
 }
 
 object Cards {
@@ -54,6 +54,7 @@ object Cards {
             .put("worldName",ext.str("world"))
             .put("rules",JSONArray(regexes(layers)))
             .put("scripts", JSONArray(scripts(ext.opt("tavern_helper") ?: ext.opt("TavernHelper"))))
+        ext.str("ditan_role_id").takeIf { it.length in 1..100 }?.let { role.put("sourceRoleId",it) }
         role.newChat(user)
         if(onPicture!=null) {
             if(isPng(bytes)) onPicture(bytes)

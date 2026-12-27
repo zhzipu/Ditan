@@ -151,7 +151,8 @@ private fun switches(p:JSONObject):List<PanelSwitch>{
                     session.dirty -> "有未保存的更改"
                     else -> session.scriptNames.getOrNull(selected) ?: session.source.str("name")
                 }
-                Text(subtitle,color=Muted,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                val scope=if(vm.role.current().has("sessionPreset"))"仅本会话" else "全局默认"
+                Text("$scope · $subtitle",color=Muted,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
             if(selected>=0)TextButton({back()},enabled=!vm.busy && !session.waiting){Text("列表")}
             TextButton(vm::savePanel,enabled=session.dirty && !session.waiting && !vm.busy){Text("保存")}

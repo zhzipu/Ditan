@@ -94,7 +94,7 @@ private fun JSONObject.keyText(key:String,alt:String):String {
                         else -> "运行受信任的逻辑脚本，支持消息事件、聊天变量和按钮。无网页、DOM 或远程模块。每次事件重新执行脚本。"
                     })
                 }
-                if(kind=="rules") Presets.active(vm.settings)?.let{preset->
+                if(kind=="rules") vm.currentPreset?.let{preset->
                     item {
                         val rules=Presets.rules(preset)
                         OutlinedButton({vm.presetTab=4;vm.screen=Screen.Preset},Modifier.fillMaxWidth()) {

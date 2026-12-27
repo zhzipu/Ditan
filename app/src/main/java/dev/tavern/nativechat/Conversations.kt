@@ -38,6 +38,7 @@ fun JSONObject.branch(index:Int) {
         .put("title",source.label().take(32)+" · 分支")
         .put("time",System.currentTimeMillis()).touch()
     val snapshot=kept.last().optJSONObject("varsAfter")
+    if(copy.optJSONObject("summary")?.optInt("count")?.let { it>=kept.size }==true)copy.remove("summary")
     if(snapshot!=null) copy.put("vars",snapshot.copyJson())
     put("chats",JSONArray(listOf(copy)+list("chats")))
 }
@@ -58,11 +59,13 @@ fun JSONObject.truncateFrom(index:Int) {
     val snapshot=messages[index].optJSONObject("varsBefore")
         ?: messages.take(index).asReversed().firstNotNullOfOrNull{it.optJSONObject("varsAfter")}
     put("messages",JSONArray(messages.take(index)))
+    if((optJSONObject("summary")?.optInt("count") ?: -1)>=index)remove("summary")
     if(snapshot!=null)put("vars",snapshot.copyJson())
     touch()
 }
 
 fun JSONObject.editMessage(index:Int,content:String) {
+    if(index<(optJSONObject("summary")?.optInt("count") ?: 0))remove("summary")
     val m=rows().getJSONObject(index)
     m.put("content",content)
     m.optJSONArray("versions")?.optJSONObject(m.optInt("selected"))?.put("content",content)
@@ -80,14 +83,17 @@ fun JSONObject.prepare(kind:Generation) {
 
 fun JSONObject.archiveAnswer(old:JSONObject,oldVars:JSONObject) {
     val replacement=rows().getJSONObject(rows().length()-1)
+    if(old.optBoolean("pinned"))replacement.put("pinned",true)
     val versions=old.optJSONArray("versions")?.let { JSONArray(it.toString()) } ?: JSONArray()
         .put(JSONObject().put("wiStarts",old.optJSONArray("wiStarts")).put("reasoning",old.str("reasoning")).put("content",old.str("content")).put("vars",oldVars.copyJson()))
     versions.put(JSONObject().put("wiStarts",replacement.optJSONArray("wiStarts")).put("reasoning",replacement.str("reasoning")).put("content",replacement.str("content")).put("vars",getJSONObject("vars").copyJson()))
     replacement.put("versions",versions).put("selected",versions.length()-1)
 }
 
-fun JSONObject.exportChat(user:String,character:String): String = buildString {
-    appendLine(JSONObject().put("user_name",user).put("character_name",character).put("chat_metadata",JSONObject()))
+fun JSONObject.exportChat(user:String,character:String,roleId:String?=null): String = buildString {
+    val metadata=JSONObject().put("ditan_role_id",roleId).put("ditan_title",str("title"))
+        .put("ditan_time",optLong("time")).put("ditan_updated",optLong("updated"))
+    appendLine(JSONObject().put("user_name",user).put("character_name",character).put("chat_metadata",metadata))
     for(m in list("messages")) {
         val mine=m.str("role")=="user"
         appendLine(JSONObject().put("name",if(mine)user else character).put("is_user",mine)
@@ -95,23 +101,45 @@ fun JSONObject.exportChat(user:String,character:String): String = buildString {
     }
 }
 
-fun JSONObject.importChat(src:String) {
-    val items=JSONArray()
-    src.removePrefix("\uFEFF").lineSequence().filter { it.isNotBlank() }.forEach { line ->
-        val obj=JSONObject(line)
-        if(obj.has("mes") && !obj.optBoolean("is_system")) {
-            items.put(JSONObject().put("role",if(obj.optBoolean("is_user")) "user" else "assistant")
-                .put("content",obj.str("mes")))
+internal data class ImportedChat(val character:String,val metadata:JSONObject,val items:JSONArray) {
+    fun addTo(role:JSONObject) {
+        role.newChat("")
+        val chat=role.current().put("messages",items)
+        metadata.str("ditan_title").takeIf { it.isNotBlank() }?.let { chat.put("title",it) }
+        for(key in listOf("time","updated")) {
+            val time=metadata.optLong("ditan_"+key)
+            if(time>0)chat.put(key,time)
         }
     }
-    require(items.length()>0) { "没有找到酒馆 JSONL 消息" }
-    newChat("")
-    current().put("messages",items)
 }
+
+internal fun parseChat(src:String):ImportedChat {
+    val items=JSONArray()
+    var header:JSONObject?=null
+    src.removePrefix("\uFEFF").lineSequence().filter { it.isNotBlank() }.forEachIndexed { index,line ->
+        val obj=JSONObject(line)
+        if(index==0 && !obj.has("mes") && (obj.has("character_name") || obj.has("chat_metadata") || obj.has("user_name"))) {
+            header=obj
+        } else if(!obj.optBoolean("is_system")) {
+            require(obj.opt("mes") is String){"第 ${index+1} 行不是有效的对话消息"}
+            val message=JSONObject().put("role",if(obj.optBoolean("is_user")) "user" else "assistant")
+                .put("content",obj.str("mes"))
+            obj.optLong("send_date").takeIf { it>0 }?.let { message.put("time",it) }
+            items.put(message)
+        }
+    }
+    val metadata=header?.optJSONObject("chat_metadata") ?: JSONObject()
+    require(items.length()>0 || (header?.has("user_name")==true && header.has("character_name") &&
+        header.optJSONObject("chat_metadata")!=null)) { "没有找到酒馆 JSONL 消息" }
+    return ImportedChat(header?.str("character_name").orEmpty().trim(),metadata,items)
+}
+
+fun JSONObject.importChat(src:String)=parseChat(src).addTo(this)
 
 fun JSONObject.cardFile():JSONObject {
     val data=profile().copyJson()
     val ext=data.optJSONObject("extensions") ?: JSONObject()
+    ext.put("ditan_role_id",str("id"))
     ext.put("depth_prompt",data.remove("depth_prompt"))
     if(str("worldName").isNotBlank())ext.put("world",str("worldName"))
     data.put("character_book",WorldBooks.export(this,true))

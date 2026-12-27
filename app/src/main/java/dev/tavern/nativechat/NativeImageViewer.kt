@@ -32,7 +32,8 @@ import kotlin.math.roundToInt
 internal fun NativeImageViewer(image:CardBlock.Picture,close:()->Unit) {
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
-    val painter=rememberAsyncImagePainter(image.url)
+    val request=remember(context,image.url){chatImageRequest(context,image.url)}
+    val painter=rememberAsyncImagePainter(request)
     val imageState by painter.state.collectAsState()
     var scale by remember(image.url){mutableFloatStateOf(1f)}
     var offsetX by remember(image.url){mutableFloatStateOf(0f)}

@@ -89,6 +89,13 @@ internal class Appearance(context: Context) {
         private set
     var nativeCards by mutableStateOf(prefs.getBoolean("nativeCards",false))
         private set
+    var readFromStart by mutableStateOf(prefs.getBoolean("readFromStart",true))
+        private set
+
+    fun enableReadFromStart(enabled:Boolean) {
+        readFromStart=enabled
+        prefs.edit { putBoolean("readFromStart",enabled) }
+    }
 
     fun enableNativeCards(enabled:Boolean) {
         nativeCards=enabled

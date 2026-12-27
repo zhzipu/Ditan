@@ -22,16 +22,25 @@ private fun title(d:JSONObject)=d.str("name").ifBlank{Presets.labels[d.str("iden
     val cfg=vm.settings
     val index=cfg.optInt("activePreset",-1)
     val presets=cfg.list("presets")
-    val p=presets.getOrNull(index)
+    val chat=vm.role.current()
+    val local=chat.has("sessionPreset")
+    val p=vm.currentPreset
     val pick=LocalPickFile.current
     val save=LocalSaveFile.current
     var removing by remember{mutableIntStateOf(-1)}
     var action by remember{mutableStateOf("")}
     val tab=if(p==null)0 else vm.presetTab
     val sections=listOf("预设","参数","提示词","格式","正则","词元偏置")
-    fun select(i:Int){vm.change{it.getJSONObject("settings").put("activePreset",i)}}
+    var replacing by remember { mutableStateOf<Int?>(null) }
+    fun applySelection(i:Int){vm.editRole { Presets.selectForChat(cfg,it.current(),i) }}
+    fun select(i:Int) {
+        if(local && p!=null)replacing=i else applySelection(i)
+    }
+    replacing?.let { i ->
+        Confirm("替换会话预设？","本会话的预设副本和修改会被替换。需要保留时，请先另存为。",{replacing=null}){applySelection(i)}
+    }
     Column(Modifier.fillMaxSize()) {
-        Heading(vm,"对话补全预设",p?.str("name") ?: "跟随模型设置") {
+        Heading(vm,"对话补全预设",(if(local)"本会话 · " else "全局默认 · ")+(p?.str("name") ?: "模型设置")) {
             if(tab!=0) TextButton({pick("preset")},enabled=!vm.busy){Text("导入预设")}
             Action(I.Add,"新建预设",!vm.busy){action="新建预设"}
         }
@@ -43,10 +52,16 @@ private fun title(d:JSONObject)=d.str("name").ifBlank{Presets.labels[d.str("iden
             }
         }
         Box(Modifier.weight(1f)) {
-            key(tab,index) {
+            key(tab,index,local) {
                 when(tab) {
                     0 -> LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                         item {
+                            Note(when {
+                                !local -> "正在跟随默认设置，编辑会影响其他跟随的会话。点选下方预设可创建本会话副本。"
+                                p==null -> "当前会话不使用预设。"
+                                else -> "当前会话使用独立副本。选择下方预设将替换副本。"
+                            })
+                            if(local)TextButton({select(-2)},enabled=!vm.busy){Text("恢复跟随默认预设")}
                             Button({pick("preset")},Modifier.fillMaxWidth(),enabled=!vm.busy){
                                 Icon(I.FileOpen,null);Text("  导入预设文件")
                             }
@@ -70,9 +85,10 @@ private fun title(d:JSONObject)=d.str("name").ifBlank{Presets.labels[d.str("iden
                         items(presets.size+1) {pos->
                             val i=pos-1
                             val item=presets.getOrNull(i)
-                            Surface(onClick={select(i)},shape=Rounded,color=if(index==i)Mist else Panel,enabled=!vm.busy) {
+                            val chosen=if(local)p==null && i==-1 else index==i
+                            Surface(onClick={select(i)},shape=Rounded,color=if(chosen)Mist else Panel,enabled=!vm.busy) {
                                 Row(Modifier.fillMaxWidth().padding(10.dp),verticalAlignment=Alignment.CenterVertically) {
-                                    RadioButton(index==i,{select(i)})
+                                    RadioButton(chosen,null)
                                     Column(Modifier.weight(1f)){
                                         Text(item?.str("name")?:"模型默认设置",fontWeight=FontWeight.Bold)
                                         Note(if(item==null)"关闭预设覆盖" else (if(BundledPreset.isBuiltIn(item))"内置默认 · " else "")+item.list("prompts").size.toString()+" 条提示词 · 温度 "+item.str("temperature").ifBlank{"默认"})
@@ -114,10 +130,11 @@ private fun title(d:JSONObject)=d.str("name").ifBlank{Presets.labels[d.str("iden
             vm.change {
                 val config=it.getJSONObject("settings")
                 require(name.isNotBlank()){"名称不能为空"}
-                if(op=="重命名") config.presets().getJSONObject(index).put("name",name)
+                if(op=="重命名") Presets.active(config,it.list("roles").first().current())!!.put("name",name)
                 else {
                     val value=if(op=="另存为")p!!.copyJson().apply{remove(BundledPreset.marker)}.put("name",name) else Presets.starter(name)
-                    config.put("activePreset",config.presets().put(value).length()-1)
+                    config.presets().put(value)
+                    Presets.selectForChat(config,it.list("roles").first().current(),config.presets().length()-1)
                 }
             }
         }
@@ -349,6 +366,8 @@ private fun numeric(key:String,s:String):Number? {
     val shown=remember(p,query){rows.indices.filter{query.isBlank() || rows[it].toString().contains(query,true)}}
     LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
         item {
+            if(Presets.ruleOptions(vm.settings,vm.role.current())?.str("source") in listOf("off","custom"))
+                Note("当前会话未使用预设正则。可在「会话设置」的「正则」中改为「随生效预设」。")
             Toggle("启用预设正则 · "+rows.size,p.optBoolean("_rulesOn",true),!vm.busy){v->vm.modifyPreset{it.put("_rulesOn",v)}}
             Toggle("仅显示正文",ReplyBody.enabled(p),!vm.busy && p.optBoolean("_rulesOn",true)){v->
                 vm.modifyPreset{it.put("_bodyOnly",v)}

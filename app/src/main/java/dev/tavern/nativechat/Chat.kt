@@ -14,7 +14,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -27,7 +29,7 @@ import kotlinx.coroutines.launch
     val chat=c.current()
     val rows=remember(chat){chat.list("messages")}
     val shown=vm.output.optJSONArray("display")
-    val bodyOnly=remember(vm.settings){ReplyBody.enabled(Presets.active(vm.settings))}
+    val bodyOnly=remember(vm.settings,chat){ReplyBody.enabled(Presets.ruleSource(vm.settings,chat))}
     val cards=if(appearance.nativeCards) remember(c,vm.settings,rows) { vm.cardSession(rows) } else null
     val context=LocalContext.current
     val save=LocalSaveFile.current
@@ -39,8 +41,17 @@ import kotlinx.coroutines.launch
     val canSend=!vm.busy
     val streaming=vm.generating
     val awayFromLatest by remember(state) { derivedStateOf { state.canScrollBackward } }
-    LaunchedEffect(rows.size,streaming,chat.str("id")) {
+    val density=LocalDensity.current
+    val scrollBar=remember(state,density){ChatScrollBar(density.density)}
+    val completed=vm.completedReplies
+    var lastSeen by remember(chat.str("id")) { mutableIntStateOf(completed) }
+    LaunchedEffect(rows.size,streaming,chat.str("id"),completed) {
+        val newReply=lastSeen!=completed
+        lastSeen=completed
         state.scrollToItem(0)
+        if(newReply && appearance.readFromStart && rows.lastOrNull()?.str("role")=="assistant") {
+            state.alignReplyStart()
+        }
     }
     fun copy(text:String) {
         val clipboard=context.getSystemService(android.content.ClipboardManager::class.java)
@@ -59,14 +70,16 @@ import kotlinx.coroutines.launch
                 Portrait(vm,c,40)
                 Column(Modifier.weight(1f).padding(start=10.dp)) {
                     Text(c.name(),fontWeight=FontWeight.Bold,fontSize=18.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    Text(if(streaming)"正在回复…" else vm.settings.str("model").ifBlank{"未连接模型"},fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(if(streaming)vm.recoveryStatus.ifBlank{"正在回复…"} else vm.settings.str("model").ifBlank{"未连接模型"},fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
             }
+            Action(I.ArrowUpward,"回顶"){scope.launch { state.goToOldest() }}
             Action(I.History,"历史对话",canSend){vm.screen=Screen.History}
             Box {
                 Action(I.MoreVert,"对话菜单",canSend){menu=true}
                 DropdownMenu(menu,{menu=false}) {
                     MenuLine("新对话",I.AddComment){menu=false;dialog="new"}
+                    MenuLine("会话设置",I.Tune){menu=false;dialog="session"}
                     MenuLine("角色设定",I.Person){menu=false;vm.openPage(Screen.Profile)}
                     MenuLine("世界书和插件",I.Extension){menu=false;vm.screen=Screen.Plugins}
                     MenuLine("对话补全预设",I.Tune){menu=false;vm.screen=Screen.Preset}
@@ -82,13 +95,13 @@ import kotlinx.coroutines.launch
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // Anchor the newest item to the composer during IME animation and text field growth.
             // Keep short conversations top-aligned and all message actions in chronological order.
-            LazyColumn(Modifier.fillMaxSize(),state=state,reverseLayout=true,
+            LazyColumn(Modifier.fillMaxSize().nestedScroll(scrollBar),state=state,reverseLayout=true,
                 contentPadding=PaddingValues(18.dp,20.dp),
                 verticalArrangement=Arrangement.spacedBy(20.dp,Alignment.Top)) {
                 if(streaming) item(key="streaming") {
                     Column {
                         Text(if(vm.generation==Generation.REGENERATE)"正在重新生成" else c.name(),color=Pine,fontSize=13.sp)
-                        MessageText(vm.partial.substringBeforeMarkup().ifBlank{if(bodyOnly)"正在生成正文…" else "…"})
+                        MessageText(vm.partial.substringBeforeMarkup().ifBlank{if(vm.summarizing)"正在压缩早期对话…" else if(bodyOnly)"正在生成正文…" else "…"})
                     }
                 }
                 items(rows.size,key={rows.lastIndex-it}) { position ->
@@ -98,6 +111,7 @@ import kotlinx.coroutines.launch
                     val last=i==rows.lastIndex
                     val value=text(i)
                     Column(Modifier.fillMaxWidth(),horizontalAlignment=if(mine) Alignment.End else Alignment.Start) {
+                        if(row.optBoolean("pinned"))Text("已标记为永久记忆",fontSize=12.sp,color=Muted)
                         if(!mine) Row(verticalAlignment=Alignment.CenterVertically) {
                             Text(c.name(),fontWeight=FontWeight.SemiBold,color=Pine,fontSize=14.sp,maxLines=1,modifier=Modifier.weight(1f,fill=false))
                             val time=row.optLong("time",if(i==0)chat.optLong("time") else 0)
@@ -146,10 +160,13 @@ import kotlinx.coroutines.launch
             if(rows.isEmpty() && !streaming) Text("发一条消息，开始对话",Modifier.align(Alignment.Center),color=Muted)
             if(awayFromLatest) FilledTonalIconButton({scope.launch {state.animateScrollToItem(0)}},
                 Modifier.align(Alignment.BottomEnd).padding(14.dp)) { Icon(I.ArrowDownward,"回到最新") }
+            ChatScrollHandle(state,scrollBar,Modifier.align(Alignment.CenterEnd))
         }
         if(canSend && (vm.lastFailure.isNotBlank() || rows.lastOrNull()?.str("role")=="user")) {
             Row(Modifier.padding(horizontal=18.dp),verticalAlignment=Alignment.CenterVertically) {
-                Text(vm.lastFailure.ifBlank { "尚未收到回复" },Modifier.weight(1f),color=Muted,fontSize=13.sp)
+                val resume=vm.canResumeReply()
+                Text(vm.lastFailure.ifBlank { if(resume)"已保留未完成的回复" else "尚未收到回复" },Modifier.weight(1f),color=Muted,fontSize=13.sp)
+                if(resume)TextButton({vm.send(Generation.RETRY,resume=true)}){Text("继续生成")}
                 TextButton({vm.send(if(rows.lastOrNull()?.str("role")=="user")Generation.RETRY else vm.generation)}){Text("重试")}
             }
         }
@@ -158,6 +175,28 @@ import kotlinx.coroutines.launch
             Box {
                 Action(if(tools) I.KeyboardArrowDown else I.KeyboardArrowUp,"工具",canSend){tools=true}
                 DropdownMenu(tools,{tools=false}) {
+                    val compact=Compression.enabled(vm.settings,chat)
+                    DropdownMenuItem(
+                        text={
+                            Column {
+                                Text("压缩会话（实验性）")
+                                Text(if(chat.has("compression"))"仅本会话 · 可能额外计费" else "跟随默认 · 可能额外计费",
+                                    fontSize=12.sp,color=Muted)
+                            }
+                        },
+                        leadingIcon={Icon(I.Compress,null,tint=Pine)},
+                        trailingIcon={Switch(compact,null)},
+                        enabled=canSend,
+                        onClick={tools=false;vm.setChatCompression(!compact)}
+                    )
+                    MenuLine("会话记忆 · 查看与整理",I.Bookmarks){tools=false;dialog="memory"}
+                    MenuLine("会话设置 · 预设、正则与压缩",I.Tune){tools=false;dialog="session"}
+                    DropdownMenuItem(
+                        text={Text("回复完成后回到消息开头")},
+                        leadingIcon={Icon(I.VerticalAlignTop,null,tint=Pine)},
+                        trailingIcon={Switch(appearance.readFromStart,appearance::enableReadFromStart)},
+                        onClick={tools=false;appearance.enableReadFromStart(!appearance.readFromStart)}
+                    )
                     DropdownMenuItem(
                         text={Text("原生角色卡渲染（实验性）")},
                         leadingIcon={Icon(I.FitScreen,null,tint=Pine)},
@@ -183,13 +222,15 @@ import kotlinx.coroutines.launch
                 maxLines=6,readOnly=vm.busy && !streaming,decorationBox={inner->
                     Box { if(vm.draft.isEmpty())Text("输入消息…",color=Muted);inner() }
                 })
-            FilledIconButton({if(streaming)vm.stop() else vm.send()},enabled=streaming || (canSend && (vm.draft.isNotBlank() || !Presets.active(vm.settings)?.str("send_if_empty").isNullOrBlank()))) {
+            FilledIconButton({if(streaming)vm.stop() else vm.send()},enabled=streaming || (canSend && (vm.draft.isNotBlank() || !vm.currentPreset?.str("send_if_empty").isNullOrBlank()))) {
                 Icon(if(streaming)I.Stop else I.ArrowUpward,if(streaming)"停止" else "发送")
             }
         }
     }
     val close={dialog=""}
     if(dialog=="theme") AppearanceSheet(close)
+    if(dialog=="session") ConversationSettings(vm,false,close)
+    if(dialog=="memory") MemoryDialog(vm,close)
     if(dialog=="new") NewChat(vm,close)
     if(dialog=="note") EditText("对话记忆",chat.str("note"),"此段内容会随每次请求发送",close) { value ->
         vm.editRole {it.current().put("note",value)}
@@ -202,6 +243,11 @@ import kotlinx.coroutines.launch
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     MenuLine("复制文字",I.ContentCopy){copy(text(i));close()}
                     MenuLine("编辑原文",I.Edit){dialog="edit"}
+                    val pinned=row.optBoolean("pinned")
+                    MenuLine(if(pinned)"取消永久记忆" else "标记为永久记忆",I.BookmarkBorder){
+                        close()
+                        vm.editRole { it.current().rows().getJSONObject(i).put("pinned",!pinned) }
+                    }
                     if(i==rows.lastIndex && row.str("role")=="assistant") {
                         if(i>0) MenuLine("重新生成",I.Refresh){close();vm.send(Generation.REGENERATE)}
                         if(i>0) MenuLine("生成下一候选",I.ChevronRight){close();vm.send(Generation.SWIPE)}

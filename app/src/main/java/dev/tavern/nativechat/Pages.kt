@@ -3,13 +3,19 @@ package dev.tavern.nativechat
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,9 +38,10 @@ import java.util.*
         visualTransformation=if(secret) PasswordVisualTransformation() else VisualTransformation.None)
 }
 
-@Composable fun Form(vm:Tavern,title:String,save:()->Unit,body:@Composable ColumnScope.()->Unit) {
+@Composable fun Form(vm:Tavern,title:String,save:()->Unit,actions:@Composable RowScope.()->Unit={},
+    body:@Composable ColumnScope.()->Unit) {
     Column {
-        Heading(vm,title) { TextButton(save,enabled=!vm.busy) { Text("保存") } }
+        Heading(vm,title) { actions();TextButton(save,enabled=!vm.busy) { Text("保存") } }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp,10.dp,20.dp,32.dp),verticalArrangement=Arrangement.spacedBy(14.dp),content=body)
     }
 }
@@ -73,8 +80,35 @@ import java.util.*
     },confirmButton={TextButton({open=false}){Text("取消")}})
 }
 
+private const val relayTitle="低价AI中转站，稳定，便宜，全面"
+private const val relayUrl="https://api.astrainy.com/sign-up?aff=ddWN"
+
+@Composable
+private fun RelayBanner(onOpenFailed:()->Unit) {
+    val links=LocalUriHandler.current
+    Surface(onClick={
+        try { links.openUri(relayUrl) } catch (_:IllegalArgumentException) { onOpenFailed() }
+    },modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp),
+        color=Mist,contentColor=MaterialTheme.colorScheme.onPrimaryContainer) {
+        Row(Modifier.heightIn(min=48.dp).padding(horizontal=12.dp,vertical=8.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+            Text("广告",Modifier.background(Pine,RoundedCornerShape(5.dp)).padding(horizontal=6.dp,vertical=2.dp),
+                color=MaterialTheme.colorScheme.onPrimary,style=MaterialTheme.typography.labelSmall)
+            // Keep the marquee wider than the settings panel even on tablets.
+            Text(remember { ("$relayTitle　·　").repeat(4) },
+                Modifier.weight(1f).clearAndSetSemantics { contentDescription=relayTitle }
+                    .basicMarquee(iterations=Int.MAX_VALUE,initialDelayMillis=0,repeatDelayMillis=0,
+                        spacing=MarqueeSpacing(0.dp),velocity=32.dp),
+                maxLines=1,softWrap=false,fontSize=14.sp,fontWeight=FontWeight.Medium)
+            Icon(Icons.AutoMirrored.Rounded.OpenInNew,"在浏览器中打开",Modifier.size(17.dp))
+        }
+    }
+}
+
 @Composable fun Settings(vm:Tavern) {
     val cfg = vm.settings
+    var defaults by remember { mutableStateOf(false) }
+    if(defaults)ConversationSettings(vm,true){defaults=false}
     var appearance by remember { mutableStateOf(false) }
     var backup by remember { mutableStateOf(false) }
     if (appearance) AppearanceSheet { appearance=false }
@@ -114,7 +148,18 @@ import java.util.*
         val saved=cfg.str("secret").isNotBlank() && url.trim()==cfg.str("url")
         fun reset() { vm.networkStatus="";vm.fetched=emptyList();picker=false }
         GeneralSettings(vm,{appearance=true},{backup=true})
+        Surface(onClick={defaults=true},enabled=!vm.busy,shape=Rounded,color=Panel,modifier=Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
+                Icon(I.Tune,null,tint=Pine)
+                Column(Modifier.weight(1f).padding(horizontal=12.dp)) {
+                    Text("会话默认设置",fontWeight=FontWeight.SemiBold)
+                    Note("默认预设、正则与长对话压缩")
+                }
+                Icon(I.ChevronRight,null,tint=Muted)
+            }
+        }
         Section("OpenAI 兼容接口") {
+            RelayBanner { vm.notice="无法打开链接，请检查是否已安装浏览器" }
             ModePicker("API",api.id,CompletionApi.entries.associate { it.id to it.label },!vm.busy) { id ->
                 api=CompletionApi.entries.first { it.id==id }
                 reset()
@@ -193,12 +238,17 @@ import java.util.*
 
 @Composable fun Profile(vm:Tavern) {
     val fresh = vm.origin==Screen.Library
-    val data = remember { if(fresh) JSONObject() else vm.role.profile().copyJson() }
+    var data by remember { mutableStateOf(if(fresh) JSONObject() else vm.role.profile().copyJson()) }
+    var translationOpen by remember { mutableStateOf(false) }
+    var applied by remember { mutableStateOf<CardTranslationTask?>(null) }
+    val task=if(fresh)null else vm.cardTranslations.find(vm.role.str("id"))
     var remove by remember { mutableStateOf(false) }
     Form(vm,if(fresh)"新建角色" else "角色设定",{
         if (data.str("name").isBlank()) vm.notice="请填写角色名称"
         else if(fresh) vm.add(data)
-        else vm.editRole(Screen.Chat) { it.put("profile",data) }
+        else vm.saveProfile(data,applied)
+    },actions={
+        if(!fresh)TranslationButton("翻译整张角色卡",!vm.busy && applied==null,task!=null){translationOpen=true}
     }) {
         val pick=LocalPickFile.current
         val save=LocalSaveFile.current
@@ -207,15 +257,20 @@ import java.util.*
             TextButton({pick("avatar")}){Text("更换头像")}
             TextButton({save("role")}){Text("导出角色卡")}
         }
+        if(applied!=null)Note("译文已填入。点击「保存」将自动新建对话，原对话保留在历史中。返回可放弃本次编辑。")
+        else if(task!=null)Row(verticalAlignment=Alignment.CenterVertically) {
+            Text(task.status,Modifier.weight(1f),color=Pine,fontSize=14.sp)
+            TextButton({translationOpen=true}){Text(if(task.result==null)"查看任务" else "查看译文")}
+        }
         Note("可使用 {{char}} 和 {{user}} 代表角色和你的称呼。开场白只应用于新对话。")
         for ((k,label) in listOf("name" to "角色名称","description" to "角色描述","first_mes" to "开场白",
             "personality" to "性格","scenario" to "场景","mes_example" to "对话示例","system_prompt" to "角色系统提示",
             "post_history_instructions" to "历史记录后的指令")) {
-            var text by remember(k) { mutableStateOf(data.str(k)) }
-            data.put(k,text)
+            var text by remember(data,k) { mutableStateOf(data.str(k)) }
+            if(fresh)data.put(k,text)
             Field(label,text,if(k=="name") 1 else 3){text=it;data.put(k,it)}
         }
-        var alternate by remember {mutableStateOf(data.optJSONArray("alternate_greetings")?.let { a->
+        var alternate by remember(data) {mutableStateOf(data.optJSONArray("alternate_greetings")?.let { a->
             (0 until a.length()).joinToString("\n---\n"){a.optString(it)}
         }.orEmpty())}
         Field("备用开场白 · 单独一行 --- 分隔",alternate,3){v->
@@ -224,12 +279,15 @@ import java.util.*
         }
         if(!fresh) TextButton(onClick={remove=true}) {Text("删除角色和对话",color=MaterialTheme.colorScheme.error)}
     }
+    if(translationOpen)ProfileTranslation(vm,data,task,{translationOpen=false}) {
+        applied=it
+        data=checkNotNull(it.result).profile().copyJson()
+    }
     if(remove) Confirm("删除角色？","该角色的所有聊天记录和插件配置都将删除。",{remove=false},vm::removeRole)
 }
 
 @Composable fun History(vm:Tavern) {
     val rows=vm.role.list("chats")
-    val bodyOnly=remember(vm.settings){ReplyBody.enabled(Presets.active(vm.settings))}
     val pick=LocalPickFile.current
     var start by remember {mutableStateOf(false)}
     var edit by remember {mutableIntStateOf(-1)}
@@ -272,7 +330,7 @@ import java.util.*
                         val time=SimpleDateFormat("yyyy.MM.dd  HH:mm",locale).format(Date(c.getLong("time")))
                         Note((if(index==0)"当前 · " else "")+time+" · "+c.list("messages").size+" 条")
                         Spacer(Modifier.height(8.dp))
-                        Text(chatText(c.snippet(bodyOnly)),maxLines=2,overflow=TextOverflow.Ellipsis)
+                        Text(chatText(c.snippet(ReplyBody.enabled(Presets.ruleSource(vm.settings,c)))),maxLines=2,overflow=TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -292,6 +350,8 @@ import java.util.*
                 Text(api.label+" · 后处理「"+PromptProcessing.labels[PromptProcessing.mode(vm.preview)]+"」",color=Pine,fontWeight=FontWeight.Medium)
                 if(vm.preview.has("tokenCount")) {
                     Note("预计 "+vm.preview.optInt("tokenCount")+" tokens · 已裁剪 "+vm.preview.optInt("trimmed")+" 条历史消息")
+                    if(vm.preview.optInt("recalled")+vm.preview.optInt("pinned")>0)
+                        Note("永久记忆 "+vm.preview.optInt("pinned")+" 条 · 本地召回 "+vm.preview.optInt("recalled")+" 条")
                     if(vm.preview.optBoolean("overBudget")) Text("当前上下文不足，发送前需调整预设",color=MaterialTheme.colorScheme.error)
                 }
                 Text("命中的世界书",fontWeight=FontWeight.Bold)

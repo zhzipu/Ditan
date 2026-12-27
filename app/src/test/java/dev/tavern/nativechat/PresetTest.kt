@@ -11,6 +11,39 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class PresetTest {
+    @Test fun sessionsResolveTheirOwnPresetRegexAndInheritedDefaults() {
+        val cfg=settings(Presets.starter("默认"))
+        val role=Cards.parse("""{"name":"乙","first_mes":"灯塔"}""".encodeToByteArray(),"甲")
+        val chat=role.current()
+        fun rules(word:String)=JSONObject().put("source","custom").put("includeRole",false).also {
+            Presets.setRules(it,listOf(JSONObject().put("findRegex","灯塔").put("replaceString",word).put("markdownOnly",true)))
+        }
+        cfg.put("ruleOptions",rules("全局"))
+        Presets.selectForChat(cfg,chat,0)
+        Presets.active(cfg,chat)!!.put("temperature",0.25)
+        chat.put("ruleOptions",rules("本地"))
+        val engine=Engine(File(assets,"engine.js").readText()){src->
+            val proc=ProcessBuilder("node","-e","eval(require('fs').readFileSync(0,'utf8')).then(x=>process.stdout.write(x))").start()
+            proc.outputStream.use{it.write(src)}
+            proc.inputStream.readBytes()
+        }
+        fun display()=engine.run(role,cfg).getJSONArray("display").getString(0)
+        assertEquals("本地",display())
+        assertEquals(0.25,Presets.config(cfg,chat).getDouble("temperature"),0.001)
+        role.newChat("甲")
+        assertEquals("全局",display())
+        assertEquals(0.8,Presets.config(cfg,role.current()).getDouble("temperature"),0.001)
+        Presets.selectForChat(cfg,role.current(),-1)
+        assertNull(Presets.active(cfg,role.current()))
+        assertEquals("全局",display())
+        role.openChat(1)
+        assertEquals("本地",display())
+        role.branch(0)
+        assertEquals("本地",display())
+        Presets.selectForChat(cfg,role.current(),-2)
+        assertSame(Presets.active(cfg),Presets.active(cfg,role.current()))
+    }
+
     private fun settings(p:JSONObject)=JSONObject().put("activePreset",0).put("user","甲")
         .put("model","test").put("presets",JSONArray().put(p)).put("secret","private")
     private val assets=File("src/main/assets")

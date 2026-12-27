@@ -23,7 +23,31 @@ object Presets {
     private val allowed=numbers.keys+formats.keys+setOf(PromptProcessing.key,"max_tokens","names_behavior","stream_openai","continue_prefill",
         "continue_postfix","use_sysprompt","squash_system_messages","show_thoughts","reasoning_effort","verbosity",
         "enable_web_search","stop","system_prompt","system","max_context_unlocked","bias_preset_selected","logit_bias")
-    fun active(cfg:JSONObject)=cfg.optJSONArray("presets")?.optJSONObject(cfg.optInt("activePreset",-1))
+    fun active(cfg:JSONObject,chat:JSONObject?=null):JSONObject? =
+        if(chat?.has("sessionPreset")==true)chat.optJSONObject("sessionPreset")
+        else cfg.optJSONArray("presets")?.optJSONObject(cfg.optInt("activePreset",-1))
+
+    fun selectForChat(cfg:JSONObject,chat:JSONObject,index:Int) {
+        when(index) {
+            -2 -> chat.remove("sessionPreset")
+            -1 -> chat.put("sessionPreset",JSONObject.NULL)
+            else -> chat.put("sessionPreset",cfg.getJSONArray("presets").getJSONObject(index).copyJson())
+        }
+    }
+
+    fun ruleOptions(cfg:JSONObject,chat:JSONObject)=chat.optJSONObject("ruleOptions") ?: cfg.optJSONObject("ruleOptions")
+    fun ruleSource(cfg:JSONObject,chat:JSONObject):JSONObject? {
+        val options=ruleOptions(cfg,chat)
+        return when(options?.str("source")) {
+            "off" -> null
+            "custom" -> options
+            else -> active(cfg,chat)
+        }
+    }
+
+    fun roleRules(cfg:JSONObject,role:JSONObject):List<JSONObject> =
+        if(role.optBoolean("rulesOn",true) && ruleOptions(cfg,role.current())?.optBoolean("includeRole",true)!=false)
+            role.list("rules") else emptyList()
     fun starter(name:String):JSONObject {
         val rows=labels.map { (id,label)->
             JSONObject().put("identifier",id).put("name",label).put("role","system").put("system_prompt",true)
@@ -136,8 +160,8 @@ object Presets {
         p.put("bias_presets",groups.put(key,rows)).put("bias_preset_selected",key)
     }
 
-    fun config(settings:JSONObject):JSONObject {
-        val preset=active(settings) ?: return settings
+    fun config(settings:JSONObject,chat:JSONObject?=null):JSONObject {
+        val preset=active(settings,chat) ?: return settings
         val output=JSONObject()
         for(k in settings.keys()) if(k!="presets") output.put(k,settings.opt(k))
         val cc=JSONObject()
