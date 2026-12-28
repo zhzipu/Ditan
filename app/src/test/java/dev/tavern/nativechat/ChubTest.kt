@@ -106,7 +106,7 @@ class ChubTest {
     @Test fun downloadPublicCard() = runBlocking {
         val entry=ChubEntry("slaykyh/character-card-builder-8927c8a0","Character Card Builder")
         if(System.getenv("DITAN_LIVE_CHUB")=="1") {
-            val sample=Chub.download(entry,"旅人")
+            val sample=Chub.download(entry)
             assertTrue(sample.role.name().isNotBlank())
             assertTrue(Cards.isPng(sample.png))
         }
@@ -126,12 +126,13 @@ class ChubTest {
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(status).message("test")
                 .body(bytes.toByteArray().toResponseBody()).build()
         }.build()
-        val card=Chub.download(entry,"旅人",http).role
+        val card=Chub.download(entry,http).role
         assertEquals(entry.path,card.str("chubPath"))
         assertFalse(card.optBoolean("scriptsOn",true))
         assertFalse(card.list("scripts").single().getBoolean("enabled"))
-        assertEquals("你好，旅人",card.current().rows().getJSONObject(0).str("content"))
+        assertEquals(0,card.getJSONArray("chats").length())
+        assertEquals("你好，{{user}}",card.profile().str("first_mes"))
         status=403
-        assertTrue(runCatching { Chub.download(entry,"旅人",http) }.exceptionOrNull()?.message.orEmpty().contains("403"))
+        assertTrue(runCatching { Chub.download(entry,http) }.exceptionOrNull()?.message.orEmpty().contains("403"))
     }
 }

@@ -128,8 +128,8 @@ private fun JSONObject.worldCount(settings:JSONObject):Int {
     return embedded + WorldBooks.boundBooks(this,settings).sumOf { it.optJSONArray("world")?.length() ?: 0 }
 }
 
-internal data class LibraryRow(val roleIndex:Int, val chatIndex:Int, val chat:JSONObject, val match:String?) {
-    val updated=chat.optLong("updated",chat.optLong("time"))
+internal data class LibraryRow(val roleIndex:Int, val chatIndex:Int, val chat:JSONObject?, val match:String?) {
+    val updated=chat?.optLong("updated",chat.optLong("time")) ?: 0L
 }
 
 // Keep the original indices: selecting a search result must open the matching conversation.
@@ -148,6 +148,7 @@ internal fun libraryRows(roles:List<JSONObject>, settings:JSONObject, tab:Librar
         val roleMatches=keyword.isEmpty() || role.name().contains(keyword,true) ||
             profile.str("creator").contains(keyword,true) ||
             (tags!=null && (0 until tags.length()).any { tags.optString(it).contains(keyword,true) })
+        if(chats.isEmpty() && roleMatches && tab!=LibraryTab.RECENT)rows.add(LibraryRow(i,0,null,null))
         for((j,chat) in chats.withIndex()) {
             if(tab==LibraryTab.RECENT && chat.optBoolean("hideFromRecent"))continue
             val match=if(roleMatches) null else chat.findMatch(keyword,ReplyBody.enabled(Presets.ruleSource(settings,chat))) ?: continue
@@ -232,7 +233,7 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
         }
     }
     val ids=remember(visible,recent) { visible.map {
-        (if(recent)it.chat else roles[it.roleIndex]).getString("id")
+        (if(recent)checkNotNull(it.chat) else roles[it.roleIndex]).getString("id")
     }.toSet() }
     val enabled=!vm.busy && ids.containsAll(selected)
     val all=ids==selected
@@ -246,7 +247,7 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
             val name=when {
                 !single && recent -> "对话历史-${selected.size}段.zip"
                 !single -> "角色卡-${selected.size}张.zip"
-                recent -> visible.first { it.chat.str("id") in selected }.let { SavedChat(roles[it.roleIndex],it.chat).fileName() }
+                recent -> visible.first { it.chat?.str("id") in selected }.let { SavedChat(roles[it.roleIndex],checkNotNull(it.chat)).fileName() }
                 else -> roles.first { it.str("id") in selected }.cardFileName()
             }
             save.launch(name)
@@ -280,7 +281,7 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
     val focus=LocalFocusManager.current
     var selection by rememberSaveable(tab,filter,keyword) { mutableStateOf(emptySet<String>()) }
     val selecting=tab!=LibraryTab.FAVORITES && selection.isNotEmpty()
-    val lastRole=if(recent && !searching && !selecting)roles.indexOfFirst { !it.current().optBoolean("hideFromRecent") } else -1
+    val lastRole=if(recent && !searching && !selecting)roles.indexOfFirst { it.currentOrNull()?.optBoolean("hideFromRecent")==false } else -1
     fun toggle(id:String) {
         focus.clearFocus()
         selection=if(id in selection)selection-id else selection+id
@@ -303,7 +304,7 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
             Action(I.Tune,"设置",!vm.busy){vm.openPage(Screen.Model)}
             FilledIconButton(onClick={pick("auto")},enabled=!vm.busy) { Icon(I.Add,"导入文件") }
         }
-        if(!selecting)TranslationTasks(vm.cardTranslations) { vm.openTranslationProfile(it.id) }
+        if(!selecting)TranslationTasks(vm.cardTranslations) { vm.openRoleProfile(it.id) }
         LazyColumn(Modifier.fillMaxSize(),state=state,contentPadding=PaddingValues(bottom=32.dp)) {
             if(lastRole>=0) item {
                 val first=roles[lastRole]
@@ -361,10 +362,10 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
                 }
             }
             if(all==null) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(20.dp)) }
-            items(all.orEmpty(),key={it.chat.str("id")}) { row ->
+            items(all.orEmpty(),key={if(recent)checkNotNull(it.chat).str("id") else roles[it.roleIndex].str("id")}) { row ->
                 val (i,j,chat,match)=row
                 val role=roles[i]
-                val id=(if(recent)chat else role).getString("id")
+                val id=(if(recent)checkNotNull(chat) else role).getString("id")
                 val checked=selecting && id in selection
                 val click=if(tab!=LibraryTab.FAVORITES)Modifier.combinedClickable(enabled=!vm.busy,
                     onLongClickLabel=if(recent)"多选对话" else "多选角色",onLongClick={toggle(id)},
@@ -376,14 +377,14 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
                     Portrait(vm,role,52)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-                        val title=if(recent) chat.label() else null
+                        val title=if(recent) chat?.label() else null
                         Row(verticalAlignment=Alignment.CenterVertically) {
                             Text(if(title!=null)role.name()+" · "+title else role.name(),Modifier.weight(1f),fontWeight=FontWeight.SemiBold,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                             if(recent) Text(shortDate(row.updated),color=Muted,fontSize=12.sp)
                         }
                         val summary=when {
                             match!=null && match!=title -> match
-                            recent -> chat.snippet(bodyOnly(chat))
+                            recent && chat!=null -> chat.snippet(bodyOnly(chat))
                             else -> {
                                 val count=role.list("chats").count { !it.optBoolean("hideFromRecent") }
                                 "$count 段对话  ·  ${role.worldCount(settings)} 条世界书 · ${role.list("rules").size} 条正则"

@@ -237,7 +237,8 @@ private fun RelayBanner(onOpenFailed:()->Unit) {
 }
 
 @Composable fun Profile(vm:Tavern) {
-    val fresh = vm.origin==Screen.Library
+    val fresh = vm.creatingRole
+    val firstChat = !fresh && vm.role.currentOrNull()==null
     var data by remember { mutableStateOf(if(fresh) JSONObject() else vm.role.profile().copyJson()) }
     var translationOpen by remember { mutableStateOf(false) }
     var applied by remember { mutableStateOf<CardTranslationTask?>(null) }
@@ -257,7 +258,9 @@ private fun RelayBanner(onOpenFailed:()->Unit) {
             TextButton({pick("avatar")}){Text("更换头像")}
             TextButton({save("role")}){Text("导出角色卡")}
         }
-        if(applied!=null)Note("译文已填入。点击「保存」将自动新建对话，原对话保留在历史中。返回可放弃本次编辑。")
+        if(firstChat && applied==null)Note("角色已加入角色库。可先编辑或翻译，点击「保存」后开始第一段对话。直接返回会保留角色，放弃本次编辑。")
+        if(applied!=null)Note(if(firstChat)"译文已填入。点击「保存」后将使用翻译后的开场白开始第一段对话。"
+            else "译文已填入。点击「保存」将自动新建对话，原对话保留在历史中。返回可放弃本次编辑。")
         else if(task!=null)Row(verticalAlignment=Alignment.CenterVertically) {
             Text(task.status,Modifier.weight(1f),color=Pine,fontSize=14.sp)
             TextButton({translationOpen=true}){Text(if(task.result==null)"查看任务" else "查看译文")}

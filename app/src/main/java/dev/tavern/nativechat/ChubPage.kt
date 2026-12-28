@@ -31,7 +31,7 @@ import kotlinx.coroutines.CancellationException
 
 @Composable
 internal fun ChubPage(vm:Tavern,
-    download:suspend (ChubEntry,String)->ChubDownload={entry,user->Chub.download(entry,user)},
+    download:suspend (ChubEntry)->ChubDownload={Chub.download(it)},
     reader:@Composable (ChubQuery,(ChubResults?,String)->Unit)->Unit={q,done->ChubReader(q,done)}) {
     val context=LocalContext.current
     val focus=LocalFocusManager.current
@@ -274,7 +274,7 @@ private fun ChubTag(name:String,onTag:(String)->Unit) {
 
 @Composable
 private fun ChubDetail(vm:Tavern,entry:ChubEntry,preview:ChubEntry?,imported:Boolean,
-    download:suspend (ChubEntry,String)->ChubDownload,browse:()->Unit,onTag:(String)->Unit,close:()->Unit) {
+    download:suspend (ChubEntry)->ChubDownload,browse:()->Unit,onTag:(String)->Unit,close:()->Unit) {
     var detail by remember(entry){mutableStateOf<ChubDownload?>(null)}
     var retry by remember {mutableIntStateOf(0)}
     var error by remember {mutableStateOf("")}
@@ -289,7 +289,7 @@ private fun ChubDetail(vm:Tavern,entry:ChubEntry,preview:ChubEntry?,imported:Boo
     LaunchedEffect(entry,retry) {
         if(detail!=null)return@LaunchedEffect
         error=""
-        try { detail=download(entry,vm.settings.str("user")) }
+        try { detail=download(entry) }
         catch(e:CancellationException){throw e}
         catch(e:Exception){error=if(e is java.io.IOException || e is IllegalArgumentException)e.message.orEmpty().ifBlank{"下载失败"} else "无法解析角色卡，请检查原始页面。"}
     }
@@ -341,8 +341,8 @@ private fun ChubDetail(vm:Tavern,entry:ChubEntry,preview:ChubEntry?,imported:Boo
                 },Modifier.fillMaxWidth(),enabled=card!=null && !vm.busy){
                     Text(when {
                         imported -> "已导入 · 再导入一份"
-                        preview!=null -> "导入原文并开始对话"
-                        else -> "导入并开始对话"
+                        preview!=null -> "导入原文并编辑"
+                        else -> "导入并编辑"
                     })
                 }
             }

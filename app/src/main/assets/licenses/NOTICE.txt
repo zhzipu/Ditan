@@ -1,7 +1,7 @@
-地摊 (Ditan) 0.1.0
+地摊 (Ditan) 0.1.1
 Copyright (c) 2026 zhzipu and contributors
 SPDX-License-Identifier: AGPL-3.0-only
-Corresponding source: https://github.com/zhzipu/Ditan/tree/v0.1.0
+Corresponding source: https://github.com/zhzipu/Ditan/tree/v0.1.1
 
 SillyTavern is the upstream compatibility reference for card and preset formats,
 prompt processing and World Info. This is an independent Android application.

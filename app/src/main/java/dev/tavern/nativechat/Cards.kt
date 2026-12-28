@@ -12,6 +12,7 @@ fun JSONObject.list(key: String) = optJSONArray(key)?.objects().orEmpty()
 fun JSONObject.str(key: String) = if (isNull(key)) "" else optString(key)
 fun JSONObject.copyJson() = JSONObject(toString())
 fun JSONObject.current() = getJSONArray("chats").getJSONObject(0)
+fun JSONObject.currentOrNull() = optJSONArray("chats")?.optJSONObject(0)
 fun JSONObject.profile() = getJSONObject("profile")
 fun JSONObject.name() = profile().getString("name")
 fun JSONObject.greet(user: String) = profile().str("first_mes")
@@ -31,7 +32,10 @@ object Cards {
     private val signature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
     fun isPng(bytes: ByteArray) = bytes.size >= 8 && bytes.copyOfRange(0, 8).contentEquals(signature)
 
-    fun parse(bytes: ByteArray, user: String, onPicture:((ByteArray)->Unit)?=null): JSONObject {
+    fun parse(bytes: ByteArray, user: String, onPicture:((ByteArray)->Unit)?=null): JSONObject =
+        parseRole(bytes,onPicture).apply { newChat(user) }
+
+    internal fun parseRole(bytes: ByteArray, onPicture:((ByteArray)->Unit)?=null): JSONObject {
         require(bytes.size <= LIMIT) { "文件超过 24 MB" }
         val source = if (isPng(bytes)) pngData(bytes) else bytes.decodeToString().removePrefix("\uFEFF")
         val root = JSONObject(source)
@@ -55,7 +59,7 @@ object Cards {
             .put("rules",JSONArray(regexes(layers)))
             .put("scripts", JSONArray(scripts(ext.opt("tavern_helper") ?: ext.opt("TavernHelper"))))
         ext.str("ditan_role_id").takeIf { it.length in 1..100 }?.let { role.put("sourceRoleId",it) }
-        role.newChat(user)
+        role.put("chats",JSONArray())
         if(onPicture!=null) {
             if(isPng(bytes)) onPicture(bytes)
             else embeddedIcon(root,data,ext)?.let(onPicture)

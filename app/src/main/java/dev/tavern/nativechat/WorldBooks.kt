@@ -159,7 +159,7 @@ object WorldBooks {
         arr.put(entry)
     }
 
-    fun linked(container:JSONObject,id:String)=container.optJSONObject("bookLinks")?.optBoolean(id)==true
+    fun linked(container:JSONObject?,id:String)=container?.optJSONObject("bookLinks")?.optBoolean(id)==true
     fun link(container:JSONObject,id:String,on:Boolean) {
         val links=container.optJSONObject("bookLinks") ?: JSONObject()
         container.put("bookLinks",links.put(id,on))
@@ -169,7 +169,7 @@ object WorldBooks {
     fun applies(book:JSONObject,role:JSONObject,settings:JSONObject):Boolean {
         if(!book.optBoolean("bookOn",true))return false
         val id=book.str("id")
-        return book.optBoolean("global") || linked(role,id) || linked(role.current(),id) ||
+        return book.optBoolean("global") || linked(role,id) || linked(role.currentOrNull(),id) ||
             book.str("persona").let{it.isNotBlank() && it==settings.str("user")}
     }
 
@@ -185,7 +185,7 @@ object WorldBooks {
         val books=boundBooks(role,settings)
         fun priority(book:JSONObject):Int = when {
             book.optBoolean("global") -> 3
-            linked(role.current(),book.str("id")) -> 0
+            linked(role.currentOrNull(),book.str("id")) -> 0
             book.str("persona")==settings.str("user") && book.str("persona").isNotBlank()->1
             linked(role,book.str("id")) -> 2
             else -> 3

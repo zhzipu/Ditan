@@ -51,13 +51,15 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             ChubLabels.request(settings,transport,it)
         }
     }
-    val currentPreset get()=Presets.active(settings,roles.firstOrNull()?.current())
+    val currentPreset get()=Presets.active(settings,roles.firstOrNull()?.currentOrNull())
     internal fun cardSession(rows:List<JSONObject>)=CardSession(engine,role,settings,rows)
     val ready get() = library.has("roles")
     var screen by mutableStateOf(Screen.Library)
     var origin by mutableStateOf(Screen.Library)
+    internal var creatingRole by mutableStateOf(false)
+        private set
     private val drafts = mutableStateMapOf<String,String>()
-    private val chatId get() = roles.firstOrNull()?.current()?.str("id").orEmpty()
+    private val chatId get() = roles.firstOrNull()?.currentOrNull()?.str("id").orEmpty()
     var draft:String
         get() = drafts[chatId].orEmpty()
         set(value) { if(value.isEmpty()) drafts.remove(chatId) else drafts[chatId]=value }
@@ -234,7 +236,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     private suspend fun refresh() {
         output = JSONObject()
-        if (roles.isEmpty()) return
+        if (roles.firstOrNull()?.currentOrNull()==null) return
         output = withContext(Dispatchers.Default) { engine.run(role,settings) }
         output.str("notice").takeIf { it.isNotEmpty() }?.let { notice = it }
     }
@@ -250,6 +252,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     fun openPage(page: Screen) {
         if(page==Screen.Model) { networkStatus=""; fetched=emptyList() }
+        if(page==Screen.Profile)creatingRole=screen==Screen.Library
         origin = screen
         screen = page
     }
@@ -269,9 +272,11 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         edit(it.getJSONArray("roles").getJSONObject(0))
     }
 
-    internal fun openTranslationProfile(id:String) {
+    internal fun openRoleProfile(id:String) {
         if(busy)return
-        origin=Screen.Chat
+        val selectedRole=roles.firstOrNull { it.str("id")==id } ?: return
+        creatingRole=false
+        origin=if(selectedRole.currentOrNull()==null)Screen.Library else Screen.Chat
         selectBook("")
         change(Screen.Profile) { next->
             val all=next.list("roles").toMutableList()
@@ -294,7 +299,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                 target.put("world",checkNotNull(applied.result).getJSONArray("world"))
             }
             target.put("profile",edited)
-            if(applied!=null)target.newChat(updated.getJSONObject("settings").str("user"))
+            if(applied!=null || target.currentOrNull()==null)target.newChat(updated.getJSONObject("settings").str("user"))
             updated
         }
         replace(next)
@@ -313,6 +318,8 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     }
 
     fun select(i:Int, chatIndex:Int=0) {
+        val selected=roles[i]
+        if(selected.currentOrNull()==null)return openRoleProfile(selected.getString("id"))
         selectBook("")
         lastFailure=""
         change(Screen.Chat) {
@@ -357,15 +364,25 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         notice="已导入「${card.name()}」"+if(avatarSaved)"" else " · 头像无法解码，已使用首字"
     }
 
+    private fun editImportedRole() {
+        tab=LibraryTab.ROLES
+        creatingRole=false
+        origin=Screen.Library
+        screen=Screen.Profile
+    }
+
     private suspend fun insert(card:JSONObject) {
         selectBook("")
         card.linkImportedBook(settings)
         replace(library.copyJson().put("roles",JSONArray(listOf(card)+roles)))
         lastFailure=""
         clearLibrarySearch()
-        tab=LibraryTab.RECENT
-        draft = ""
-        screen = Screen.Chat
+        if(card.currentOrNull()==null)editImportedRole()
+        else {
+            tab=LibraryTab.RECENT
+            draft=""
+            screen=Screen.Chat
+        }
         refresh()
     }
 
@@ -568,7 +585,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         val (next,rendered)=withContext(Dispatchers.IO) {
             val next=archive.restore(library,parts)
             val current=next.list("roles").firstOrNull()
-            val rendered=if(current==null) JSONObject() else engine.run(current,next.getJSONObject("settings"))
+            val rendered=if(current?.currentOrNull()==null) JSONObject() else engine.run(current,next.getJSONObject("settings"))
             if(Part.AVATARS in parts) archive.withAvatars(::avatar){write(next)} else write(next)
             next to rendered
         }
@@ -581,6 +598,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         selectBook("")
         library=next
         output=rendered
+        if(origin==Screen.Chat && roles.firstOrNull()?.currentOrNull()==null)origin=Screen.Library
         if(Part.CARDS in parts)cardTranslations.discard(cardTranslations.tasks.map { it.id }.toSet())
         if(Part.AVATARS in parts)avatarVersion++
         if(Part.CHATS in parts)lastFailure=""
@@ -695,8 +713,11 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         selectBook("")
         lastFailure=""
         clearLibrarySearch()
-        tab=if(batch.chats.isEmpty())LibraryTab.ROLES else LibraryTab.RECENT
-        screen=if(file==null)Screen.Chat else Screen.Library
+        if(batch.cards.isNotEmpty())editImportedRole()
+        else {
+            tab=LibraryTab.RECENT
+            screen=if(file==null)Screen.Chat else Screen.Library
+        }
         refresh()
         notice=batch.summary()
     }
@@ -769,7 +790,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             var failed=false
             val card = withContext(Dispatchers.IO) {
                 var icon:ByteArray?=null
-                val c=Cards.parse(data,settings.str("user")){icon=it}
+                val c=Cards.parseRole(data){icon=it}
                 icon?.let { try { picture(it,c) } catch(_:Exception) { failed=true } }
                 c
             }

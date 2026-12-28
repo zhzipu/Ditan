@@ -110,7 +110,7 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
                 Screen.Chat -> Chat(vm)
                 Screen.Plugins -> Plugins(vm,pick)
                 Screen.Model -> key(vm.restoredVersion){Settings(vm)}
-                Screen.Profile -> Profile(vm)
+                Screen.Profile -> key(if(vm.creatingRole)null else vm.role.str("id")) { Profile(vm) }
                 Screen.History -> History(vm)
                 Screen.Preview -> Preview(vm)
                 Screen.Preset -> PresetPage(vm)

@@ -30,6 +30,19 @@ class ImportsTest {
         }
     }
 
+    @Test fun mixedArchiveKeepsImportedHistoryWithoutExtraGreeting() {
+        val batch=LibraryImport(JSONObject().put("settings",JSONObject()).put("roles",JSONArray()))
+        batch.cards.add(Cards.parseRole("""{"name":"甲","first_mes":"新开场白"}""".encodeToByteArray()))
+        batch.cards.add(Cards.parseRole("""{"name":"乙","first_mes":"尚未编辑"}""".encodeToByteArray()))
+        batch.chats.add(parseChat("""{"character_name":"甲","user_name":"旅人"}
+            {"mes":"保留原对话","is_user":false}"""))
+        batch.finish()
+        val roles=batch.library.list("roles")
+        assertEquals(listOf("乙","甲"),roles.map { it.name() })
+        assertNull(roles.first().currentOrNull())
+        assertEquals("保留原对话",roles.last().list("chats").single().list("messages").single().str("content"))
+    }
+
     @Test fun legacyHistoriesMatchByNameWithoutOverwritingOtherRoles() {
         fun role(name:String)=Cards.parse(JSONObject().put("name",name).put("first_mes","开场白").toString().encodeToByteArray(),"旅人")
         val db=JSONObject().put("settings",JSONObject().put("user","旅人"))

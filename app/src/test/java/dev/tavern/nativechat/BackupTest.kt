@@ -30,6 +30,20 @@ class BackupTest {
         Backup.write(out,db,parts,prefs){File(folder.root,it)}
         return Backup.read(out.toByteArray().inputStream(),folder.root)
     }
+    @Test fun roleWithoutChatSurvivesBackupAndStaysOutOfRecent(){
+        val original=data()
+        original.list("roles").single().put("chats",JSONArray()).put("favorite",true)
+        val backup=save(original,Part.entries.toSet())
+        val restored=backup.restore(data().put("roles",JSONArray()),backup.parts)
+        val role=restored.list("roles").single()
+        assertNull(role.currentOrNull())
+        val cfg=restored.getJSONObject("settings")
+        fun library(tab:LibraryTab)=libraryRows(listOf(role),cfg,tab,LibraryFilter.ALL,"测试角色")
+        assertTrue(library(LibraryTab.RECENT).isEmpty())
+        assertNull(library(LibraryTab.ROLES).single().chat)
+        assertNull(library(LibraryTab.FAVORITES).single().chat)
+        assertEquals(1,WorldBooks.boundBooks(role,cfg).size)
+    }
     @Test fun roundTripAndSecrets(){
         val original=data()
         val backup=save(original,Part.entries.toSet())

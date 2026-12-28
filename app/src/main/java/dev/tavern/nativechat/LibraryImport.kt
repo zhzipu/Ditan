@@ -26,7 +26,7 @@ internal class LibraryImport(source:JSONObject) {
             when(detectImport(bytes,entry.name)) {
                 "role" -> {
                     var icon:ByteArray?=null
-                    val card=Cards.parse(bytes,settings.str("user")) { icon=it }
+                    val card=Cards.parseRole(bytes) { icon=it }
                     cards.add(card)
                     icon?.let { try { saveIcon(it,card) } catch(_:Exception) { missingIcons++ } }
                 }
@@ -52,8 +52,7 @@ internal class LibraryImport(source:JSONObject) {
         // An unmatched or ambiguous name must never attach a history to an unrelated card.
         created.firstOrNull { it.name()==name && it.str("sourceRoleId")==id }?.let { return it }
         val profile=JSONObject().put("name",name).put("description","")
-        val card=Cards.parse(profile.toString().encodeToByteArray(),settings.str("user"))
-        card.put("chats",JSONArray())
+        val card=Cards.parseRole(profile.toString().encodeToByteArray())
         if(id.isNotBlank())card.put("sourceRoleId",id)
         created.add(card)
         return card
@@ -69,7 +68,13 @@ internal class LibraryImport(source:JSONObject) {
             // Exports put the active chat first, and addTo prepends to the role's history.
             items.asReversed().forEach { it.addTo(role) }
         }
-        library.put("roles",JSONArray((histories.keys+cards+existing).toList()))
+        // The editor uses the first role. Prefer an imported card without any saved history.
+        val ordered=linkedSetOf<JSONObject>()
+        cards.firstOrNull { it.currentOrNull()==null }?.let { ordered.add(it) }
+        ordered.addAll(cards)
+        ordered.addAll(histories.keys)
+        ordered.addAll(existing)
+        library.put("roles",JSONArray(ordered.toList()))
     }
 
     fun summary()=buildList {

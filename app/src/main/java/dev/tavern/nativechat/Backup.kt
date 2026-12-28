@@ -108,7 +108,7 @@ internal class Backup private constructor(
             if(Part.SCRIPTS in selected) scripts.forEach { it.put("enabled",false) }
             if(!role.has("chats"))role.newChat(cfg.str("user"))
             val chats=role.records("chats")
-            require(chats.isNotEmpty())
+            // A role imported from the catalog may still be waiting for its first edit.
             for(chat in chats) {
                 chat.getJSONObject("vars")
                 for(m in chat.records("messages")) {

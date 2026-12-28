@@ -150,7 +150,7 @@ internal object Chub {
     private val http by lazy { OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .callTimeout(40,TimeUnit.SECONDS).build() }
 
-    suspend fun download(entry:ChubEntry,user:String,client:OkHttpClient=http):ChubDownload =
+    suspend fun download(entry:ChubEntry,client:OkHttpClient=http):ChubDownload =
         suspendCancellableCoroutine { continuation ->
             val call=client.newCall(Request.Builder().url(entry.png).build())
             continuation.invokeOnCancellation { call.cancel() }
@@ -168,7 +168,7 @@ internal object Chub {
                         }
                         if(!continuation.isActive)return
                         require(Cards.isPng(bytes)){"下载内容不是 PNG 角色卡"}
-                        val role=Cards.parse(bytes,user).put("chubPath",entry.path).put("scriptsOn",false)
+                        val role=Cards.parseRole(bytes).put("chubPath",entry.path).put("scriptsOn",false)
                         role.list("scripts").forEach { it.put("enabled",false) }
                         continuation.resume(ChubDownload(role,bytes))
                     } catch(e:Exception) {
