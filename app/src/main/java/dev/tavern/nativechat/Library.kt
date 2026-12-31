@@ -132,7 +132,7 @@ internal data class LibraryRow(val roleIndex:Int, val chatIndex:Int, val chat:JS
     val updated=chat?.optLong("updated",chat.optLong("time")) ?: 0L
 }
 
-// Keep the original indices: selecting a search result must open the matching conversation.
+// Recent results keep the matching conversation index. Role rows open by character ID.
 internal fun libraryRows(roles:List<JSONObject>, settings:JSONObject, tab:LibraryTab,
                          filter:LibraryFilter, query:String):List<LibraryRow> {
     val keyword=query.trim()
@@ -369,7 +369,11 @@ private fun LibrarySelectionBar(vm:Tavern,selected:Set<String>,visible:List<Libr
                 val checked=selecting && id in selection
                 val click=if(tab!=LibraryTab.FAVORITES)Modifier.combinedClickable(enabled=!vm.busy,
                     onLongClickLabel=if(recent)"多选对话" else "多选角色",onLongClick={toggle(id)},
-                    onClick={if(selecting)toggle(id) else vm.select(i,j)})
+                    onClick={when {
+                        selecting->toggle(id)
+                        recent->vm.select(i,j)
+                        else->vm.openRoleProfile(id)
+                    }})
                 else Modifier.clickable(enabled=!vm.busy){vm.select(i,j)}
                 Row(Modifier.fillMaxWidth().background(if(checked)Mist else Color.Transparent)
                     .then(click).then(if(selecting)Modifier.semantics { selected=checked } else Modifier)

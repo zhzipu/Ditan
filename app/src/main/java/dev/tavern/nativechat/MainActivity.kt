@@ -120,7 +120,8 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
         UpdateDialog(vm)
         vm.pendingBackup?.let { BackupChoices(vm,it,vm::cancelRestore) }
         if (vm.busy && !vm.generating) LinearProgressIndicator(Modifier.fillMaxWidth())
-        SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=if(vm.screen==Screen.Chat)86.dp else 0.dp))
+        val hasBottomAction=vm.screen==Screen.Chat || (vm.screen==Screen.Profile && !vm.creatingRole)
+        SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=if(hasBottomAction)86.dp else 0.dp))
     }
     }
 }
@@ -129,9 +130,9 @@ val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化�
     IconButton(onClick=click,enabled=enabled) { Icon(icon,label) }
 }
 
-@Composable fun Heading(vm:Tavern,title:String,sub:String="",actions:@Composable RowScope.()->Unit={}) {
+@Composable fun Heading(vm:Tavern,title:String,sub:String="",onBack:()->Unit=vm::back,actions:@Composable RowScope.()->Unit={}) {
     Row(Modifier.fillMaxWidth().padding(8.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
-        Action(Icons.AutoMirrored.Rounded.ArrowBack,"返回",!vm.busy,vm::back)
+        Action(Icons.AutoMirrored.Rounded.ArrowBack,"返回",!vm.busy,onBack)
         Column(Modifier.weight(1f)) {
             Text(title,fontWeight=FontWeight.Bold,fontSize=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             if (sub.isNotBlank()) Text(sub,color=Muted,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)

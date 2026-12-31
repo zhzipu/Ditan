@@ -11,11 +11,26 @@ import org.json.JSONTokener
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+internal enum class TranslationScope(val title:String) {
+    BROWSER("浏览器翻译设置"), CARD("整卡翻译设置")
+}
+
+internal enum class TranslationEngine(val label:String,val baiduModel:String="") {
+    MODEL("兼容接口"), BAIDU_LLM("百度大模型翻译","llm"), BAIDU_NMT("百度机器翻译","nmt");
+
+    companion object {
+        fun read(value:String?)=entries.firstOrNull { it.name==value } ?: MODEL
+    }
+}
+
 internal data class TranslationOptions(
-    val enabled:Boolean=false,val model:String="",val source:String="",val target:String=""
+    val enabled:Boolean=false,val model:String="",val source:String="",val target:String="",
+    val engine:TranslationEngine=TranslationEngine.MODEL
 ):java.io.Serializable {
+    val baidu get()=engine!=TranslationEngine.MODEL
+    val cacheKey get()=if(baidu)"baidu:aiTextTranslate:"+engine.baiduModel else model
     fun resolved(settings:JSONObject,locale:Locale)=copy(
-        model=model.trim().ifEmpty { settings.str("model") },
+        model=if(baidu)engine.label else model.trim().ifEmpty { settings.str("model") },
         target=target.ifEmpty { locale.toLanguageTag() }
     )
     fun save(prefs:SharedPreferences)=prefs.edit {
@@ -23,45 +38,62 @@ internal data class TranslationOptions(
         putString("model",model.trim())
         putString("source",source)
         putString("target",target)
+        putString("engine",engine.name)
     }
     companion object {
         fun load(prefs:SharedPreferences)=TranslationOptions(prefs.getBoolean("enabled",false),
-            prefs.getString("model","").orEmpty(),prefs.getString("source","").orEmpty(),prefs.getString("target","").orEmpty())
+            prefs.getString("model","").orEmpty(),prefs.getString("source","").orEmpty(),prefs.getString("target","").orEmpty(),
+            TranslationEngine.read(prefs.getString("engine",null)))
     }
 }
 
-internal data class CardSection(val title:String,val text:String,val write:(String)->Unit)
+internal enum class CardPart(val key:String,val label:String,val section:String=label) {
+    NAME("name","角色名称"),
+    GREETING("first_mes","开场白"),
+    ALTERNATES("alternate_greetings","备用开场白"),
+    DESCRIPTION("description","角色描述","角色设定"),
+    PERSONALITY("personality","性格"),
+    SCENARIO("scenario","场景"),
+    EXAMPLES("mes_example","对话示例","示例对话"),
+    NOTES("creator_notes","作者说明"),
+    SYSTEM("system_prompt","系统提示词"),
+    HISTORY("post_history_instructions","历史记录后指令"),
+    DEPTH("depth_prompt","深度提示词"),
+    WORLD("world","世界书")
+}
+
+internal data class CardSection(val part:CardPart,val title:String,val text:String,val write:(String)->Unit)
 
 // Only the profile and embedded lore are editable here. Never copy chats or executable extensions.
 internal fun translationSource(role:JSONObject,profile:JSONObject=role.profile()):JSONObject =
     JSONObject().put("profile",profile).put("world",role.optJSONArray("world") ?: JSONArray()).copyJson()
 
 internal fun cardSections(role:JSONObject):List<CardSection> = buildList {
-    fun field(data:JSONObject?,key:String,title:String) {
+    fun field(part:CardPart,data:JSONObject?,key:String=part.key,title:String=part.section) {
         val value=data?.opt(key) as? String ?: return
-        if(value.isNotBlank())add(CardSection(title,value){data.put(key,it)})
+        if(value.isNotBlank())add(CardSection(part,title,value){data.put(key,it)})
     }
     val p=role.profile()
-    field(p,"first_mes","开场白")
-    val greetings=p.optJSONArray("alternate_greetings")
-    if(greetings!=null)for(i in 0 until greetings.length()) {
-        val value=greetings.opt(i) as? String ?: continue
-        if(value.isNotBlank())add(CardSection("备选开场白 ${i+1}",value){greetings.put(i,it)})
-    }
-    field(p,"description","角色设定")
-    field(p,"personality","性格")
-    field(p,"scenario","场景")
-    field(p,"mes_example","示例对话")
-    field(p,"creator_notes","作者说明")
-    field(p,"system_prompt","系统提示词")
-    field(p,"post_history_instructions","历史记录后指令")
-    field(p.optJSONObject("depth_prompt"),"prompt","深度提示词")
-    role.list("world").forEachIndexed { i,row->
-        field(row,"comment","世界书 ${i+1} · 标题")
-        field(row,"name","世界书 ${i+1} · 名称")
-        field(row,"content","世界书 ${i+1} · 内容")
+    for(part in CardPart.entries)when(part) {
+        CardPart.NAME->Unit // Translated separately to seed the glossary.
+        CardPart.ALTERNATES->p.optJSONArray(part.key)?.let { greetings->
+            for(i in 0 until greetings.length()) {
+                val value=greetings.opt(i) as? String ?: continue
+                if(value.isNotBlank())add(CardSection(part,"备选开场白 ${i+1}",value){greetings.put(i,it)})
+            }
+        }
+        CardPart.DEPTH->field(part,p.optJSONObject(part.key),"prompt")
+        CardPart.WORLD->role.list(part.key).forEachIndexed { i,row->
+            field(part,row,"comment","世界书 ${i+1} · 标题")
+            field(part,row,"name","世界书 ${i+1} · 名称")
+            field(part,row,"content","世界书 ${i+1} · 内容")
+        }
+        else->field(part,p)
     }
 }
+
+internal fun availableCardParts(role:JSONObject):Set<CardPart> =
+    cardSections(role).mapTo(linkedSetOf(CardPart.NAME)) { it.part }
 
 internal open class TranslationFailure(val hint:String):Exception(hint)
 
@@ -92,6 +124,7 @@ internal val structure by lazy { Regex(
 private val letter by lazy { Regex("""\p{L}""") }
 private val borders by lazy { Regex("""^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}]+$""") }
 private val macroBoundary by lazy { Regex("""\{\{|\}\}""") }
+internal fun String.plainCardName()=replace(borders,"")
 internal fun endMacro(text:String,from:Int):Int {
     var depth=1
     for(part in macroBoundary.findAll(text,from)) {
@@ -155,7 +188,7 @@ private class TranslationText(val source:String) {
 
 private val spacing by lazy { Regex("""[ \t\r\n]+""") }
 
-private fun cleanTranslation(raw:Any?):String? {
+internal fun cleanTranslation(raw:Any?):String? {
     if(raw !is String)return null
     val text=raw.trim().replace(spacing," ")
     if(text.isEmpty() || text.any(Char::isISOControl))return null
@@ -214,7 +247,10 @@ private fun parsePassage(raw:String,source:String):TranslationReply {
 
 internal class ChubTranslator(val options:TranslationOptions,
     private val streaming:(suspend (String,String,(String)->Unit)->String)?=null,
+    private val agent:CardFillAgent?=null,
+    private val baidu:BaiduTranslation?=null,
     private val complete:suspend (system:String,input:String)->String) {
+    val usesAgent get()=agent!=null
 
     private suspend fun ask(parts:List<TranslationBlock>,names:Map<String,String>,sample:String,
         corrections:Map<TranslationBlock,String>,passage:Boolean,draft:CardTranslationDraft?):TranslationReply {
@@ -241,6 +277,8 @@ internal class ChubTranslator(val options:TranslationOptions,
                 append(part.source.substring(prefix?.offset ?: 0))
             }
             val input=JSONObject().put("texts",indexed { it.source })
+            val titleIds=parts.indices.filter { parts[it].previewTitle }
+            if(titleIds.isNotEmpty())input.put("titleIds",JSONArray(titleIds))
             if(card)input.put("sections",indexed(::section)).put("glossary",JSONObject(names.toMap()))
             if(sample.isNotBlank())input.put("context",sample)
             if(corrections.isNotEmpty())input.put("corrections",indexed { corrections.getValue(it) })
@@ -262,7 +300,7 @@ internal class ChubTranslator(val options:TranslationOptions,
                 draft.report("正在翻译${parts.first().label} · 已接收 ${text.length} 字符")
                 if(part==null)return
                 val raw=prefix?.text.orEmpty()+text
-                val valid=part.completedPrefix(raw,names) ?: return
+                val valid=part.completedPrefix(raw,draft.requiredNames) ?: return
                 if(valid.offset>(draft.prefixes[part]?.offset ?: 0)) {
                     draft.prefixes[part]=valid
                     draft.save(true)
@@ -284,6 +322,11 @@ internal class ChubTranslator(val options:TranslationOptions,
                 if(e is Model.ResponseError && e.contextLimit)throw OutputLimit()
                 if(e is OutputLimit || e is java.io.IOException)record(received,true)
                 val advanced=part!=null && (draft.prefixes[part]?.offset ?: 0)>(prefix?.offset ?: 0)
+                if(streaming!=null && !advanced && e is java.io.InterruptedIOException &&
+                    part!=null && part.source.length>=400 && corrections.isEmpty()) {
+                    draft.report("长段落超时，拆成小段后重试")
+                    throw OutputLimit()
+                }
                 val ms=if(e is OutputLimit && advanced && attempt<MAX_RECONNECTS)0L
                     else reconnectDelay(e,attempt+1) ?: throw e
                 attempt++
@@ -311,12 +354,16 @@ internal class ChubTranslator(val options:TranslationOptions,
                 val value=part.restoreLayout(raw)
                 if(value==null)failed[part]="换行或空行数量不一致，请按原文逐行翻译"
                 else {
-                    val error=part.problem(value,names)
+                    val error=part.problem(value,draft?.requiredNames ?: names)
+                        ?: if(part.isName && !validCharacterName(options.target,part.source,value))CHINESE_NAME_REQUIRED else null
                     if(error==null)translated[part]=value else failed[part]=error
                 }
             } else {
                 val value=cleanTranslation(raw)
-                if(value==null)failed[part]="译文插入了原文没有的格式标记" else translated[part]=value
+                if(value==null)failed[part]="译文插入了原文没有的格式标记"
+                else if(part.previewTitle && corrections.isEmpty() && !validCharacterName(options.target,part.source,value))
+                    failed[part]=CHINESE_NAME_REQUIRED
+                else translated[part]=value
             }
         }
         if(draft!=null)for(part in parts) {
@@ -340,7 +387,54 @@ internal class ChubTranslator(val options:TranslationOptions,
 
     private suspend fun translate(blocks:List<TranslationBlock>,names:MutableMap<String,String> = linkedMapOf(),sample:String="",
         translated:MutableMap<TranslationBlock,String> = mutableMapOf(),progress:(String)->Unit={},draft:CardTranslationDraft?=null) {
-        val parts=blocks.distinct().filterNot(translated::containsKey)
+        if(baidu!=null) {
+            baidu.translate(blocks,translated,draft,progress,options)
+            return
+        }
+        if(draft==null || sample.isNotEmpty()) {
+            translateBatch(blocks,names,sample,translated,progress,draft)
+            return
+        }
+        val saved=draft.pieceParents()
+        val work=blocks.filterNot(translated::containsKey).flatMap { block->
+            if(block in draft.prefixes || (agent==null && block.label !in saved))
+                listOf(block)
+            else block.agentPieces()
+        }
+        translateBatch(work,names,sample,translated,progress,draft)
+    }
+
+    // When tools stop halfway through a block, the ordinary translator may
+    // only see gaps. Keep complete siblings even if the fallback also fails.
+    private suspend fun fillGaps(block:TranslationBlock,draft:CardTranslationDraft) {
+        val ranges=block.agentRanges()
+        val saved=draft.fragments.getValue(block)
+        val missing=ranges.filterNot { it.first in saved }
+        for(batch in missing.chunked(8)) {
+            draft.report("补译"+block.label+" · 剩余 "+(ranges.size-saved.size)+" 片段")
+            val pieces=batch.map { block.copy(label=block.label+" · 片段 "+it.first,
+                source=block.source.substring(it),insideHtmlFence=false) }
+            val values=mutableMapOf<TranslationBlock,String>()
+            val failed=requestParts(pieces,values,draft.names,"",plain=pieces.size==1,draft=draft)
+            for((i,piece) in pieces.withIndex()) {
+                val text=cleanTranslation(values[piece])
+                val issue=failed[piece] ?: segmentProblem(piece.source,text,draft.requiredNames)
+                if(issue==null && text!=null)saved[batch[i].first]=text
+                else draft.failed[block.label]=block.label+" · "+(issue ?: "片段未完成")
+                draft.prefixes.remove(piece)
+            }
+            draft.updateProgress(listOf(block))
+            draft.save(false)
+        }
+        draft.joinSegments(block,ranges)?.let { draft.failed[block.label]=block.label+" · "+it }
+        draft.save(false)
+    }
+
+    private suspend fun translateBatch(blocks:List<TranslationBlock>,names:MutableMap<String,String>,sample:String,
+        translated:MutableMap<TranslationBlock,String>,progress:(String)->Unit,draft:CardTranslationDraft?) {
+        if(draft!=null)agent?.fill(blocks,sample,draft)
+        if(draft!=null)for(block in blocks)if(block in draft.fragments && block !in translated)fillGaps(block,draft)
+        val parts=blocks.distinct().filterNot { it in translated || draft?.fragments?.containsKey(it)==true }
         for(block in parts)if(!block.needsTranslation())translated[block]=block.source
         fun TranslationBlock.isPassage()=label.isNotEmpty() && sample.isEmpty() &&
             (source.length>=PASSAGE_LENGTH || partOfLongSection)
@@ -350,7 +444,8 @@ internal class ChubTranslator(val options:TranslationOptions,
             val from=offset
             var size=0
             val plain=pending[from].isPassage()
-            while(offset<pending.size && offset-from<32 && size+pending[offset].source.length<=BLOCK_LIMIT) {
+            val budget=if(agent!=null && draft!=null)AGENT_LIMIT else BLOCK_LIMIT
+            while(offset<pending.size && offset-from<32 && (offset==from || size+pending[offset].source.length<=budget)) {
                 if(offset>from && (plain || pending[offset].isPassage()))break
                 size+=pending[offset++].source.length
             }
@@ -372,7 +467,7 @@ internal class ChubTranslator(val options:TranslationOptions,
                             else if(piece !in translated)requestParts(listOf(piece),translated,names,"",mapOf(piece to OUTPUT_LIMIT),true,draft)
                         }
                         val whole=prefix?.text.orEmpty()+pieces.joinToString("") { translated.getValue(it) }
-                        single.problem(whole,names)?.let { error->
+                        single.problem(whole,draft?.requiredNames ?: names)?.let { error->
                             pieces.forEach { translated.remove(it) }
                             draft?.prefixes?.remove(single)
                             throw BlockFailure("${single.label} · $error")
@@ -398,14 +493,16 @@ internal class ChubTranslator(val options:TranslationOptions,
                 if(draft==null || sample.isNotEmpty())throw e
                 for(block in group)if(block !in translated)draft.failed[block.label]=e.hint
             }
+            draft?.updateProgress(group)
             draft?.save?.invoke(false)
         }
     }
 
-    private suspend fun previews(values:List<String>):List<String> {
+    internal suspend fun previews(values:List<String>,listing:Boolean=false):List<String> {
         val documents=values.map { TranslationText(it) }
+        val titles=if(listing)documents.filterIndexed { i,_->i%2==0 }.flatMap { it.prose }.toSet() else emptySet()
         val translated=mutableMapOf<TranslationBlock,String>()
-        translate(documents.flatMap { it.prose }.distinct().map { TranslationBlock("",it) },translated=translated)
+        translate(documents.flatMap { it.prose }.distinct().map { TranslationBlock("",it,previewTitle=it in titles) },translated=translated)
         val results=translated.mapKeys { it.key.source }
         return documents.map { it.render(results) }
     }
@@ -423,108 +520,129 @@ internal class ChubTranslator(val options:TranslationOptions,
             } else true
         }
         if(pending.isNotEmpty())onMiss()
+        var unresolved=0
         for(group in pending.chunked(6)) {
             if(cache?.generation!=generation)return
             val output=previews(group.flatMap { entry->
                 val hit=hits[entry.path]
                 listOf(if(hit?.title==null)entry.title else "",if(hit?.description==null)entry.description else "")
-            })
+            },listing=true)
             val batch=linkedMapOf<ChubEntry,ChubEntry>()
             group.forEachIndexed { index,entry->
                 val hit=hits[entry.path]
-                batch[entry]=entry.copy(title=hit?.title ?: output[index*2],description=hit?.description ?: output[index*2+1])
+                val title=hit?.title ?: output[index*2]
+                if(validCharacterName(options.target,entry.title,title))
+                    batch[entry]=entry.copy(title=title,description=hit?.description ?: output[index*2+1])
+                else unresolved++
             }
             if(cache!=null && generation!=null)cache.store(options,batch,generation)
             if(cache?.generation!=generation)return
             batch.forEach { (entry,preview)->update(entry,preview) }
         }
+        if(unresolved>0)throw TranslationFailure("${unresolved} 张卡的姓名未译成中文，已保留原文。")
     }
 
     suspend fun card(original:JSONObject,cachedName:String?=null,
-        draft:CardTranslationDraft=CardTranslationDraft(),progress:(String)->Unit):JSONObject {
+        draft:CardTranslationDraft=CardTranslationDraft(),selection:Set<CardPart> = CardPart.entries.toSet(),
+        progress:(String)->Unit):JSONObject {
         val role=translationSource(original)
-        val fields=cardSections(role)
+        val fields=cardSections(role).filter { it.part in selection }
+        val translateName=CardPart.NAME in selection
+        if(!translateName && fields.isEmpty())throw TranslationFailure("请至少选择一项翻译内容。")
         val names=draft.names
         val name=role.name()
+        draft.characterKey=name.plainCardName()
+        val cached=cachedName?.takeIf { validCharacterName(options.target,name,it) }
+        if(translateName)draft.checkName(options.target,name)
+        if((baidu!=null || agent!=null) && !translateName)draft.useOriginalName()
         val translated=draft.translations
         draft.report=progress
         draft.failed.clear()
-        val title=draft.title ?: cachedName ?: run {
-            val blocks=cardBlocks("角色名称",name)
-            val context=fields.asSequence().filter { it.title=="角色设定" || it.title=="开场白" || it.title=="性格" }
-                .map { it.title+"\n"+it.text.take(600) }.joinToString("\n\n")
+        val groups=fields.map { cardBlocks(it.title,it.text) }
+        if(agent!=null && (draft.memory.isEmpty() || translateName && draft.title==null && cached==null))
+            draft.planProgress(fields,groups,name.takeIf { translateName })
+        val title=if(!translateName)name else draft.title ?: cached ?: run {
+            val blocks=cardBlocks("角色名称",name,if(baidu!=null)BAIDU_LIMIT else BLOCK_LIMIT)
+            val contextParts=setOf(CardPart.DESCRIPTION,CardPart.GREETING,CardPart.PERSONALITY)
+            val context=if(baidu!=null)"" else fields.asSequence().filter { it.part in contextParts }
+                .map { field->
+                    val sample=field.text.take(600)
+                    val prose=if(agent==null)sample else TranslationBlock(field.title,field.text).safeContext().take(600)
+                    field.title+"\n"+prose
+                }.joinToString("\n\n")
             translate(blocks,names,context,translated,progress,draft)
             if(blocks.any { it !in translated })throw TranslationFailure(draft.failed.values.firstOrNull() ?: "角色名称翻译失败")
             blocks.joinToString("") { translated.getValue(it) }
         }
-        draft.title=title
-        draft.save(false)
-        val plainName=name.replace(borders,"")
-        val plainTitle=title.replace(borders,"")
-        if(plainName.length in 1..120 && plainTitle.length in 1..120 && !structure.containsMatchIn(plainName) &&
-            !structure.containsMatchIn(plainTitle))names[plainName]=plainTitle
-        role.profile().put("name",title)
-        val groups=fields.map { cardBlocks(it.title,it.text) }
-        translate(groups.flatten(),names,translated=translated,progress=progress,draft=draft)
-        progress("正在检查整卡译名和格式…")
-        for(block in groups.flatten()) {
-            val value=translated[block] ?: continue
-            if(value==block.source && !block.needsTranslation())continue
-            val issue=block.problem(value,names) ?: continue
-            translated.remove(block)
-            draft.failed[block.label]="${block.label} · $issue"
+        if(translateName) {
+            if(!validCharacterName(options.target,name,title))throw TranslationFailure(CHINESE_NAME_REQUIRED)
+            draft.title=title
+            draft.updateProgress(cardBlocks("角色名称",name))
         }
+        val plainName=draft.characterKey
+        val plainTitle=title.plainCardName()
+        if((translateName || (plainName !in names && fields.any { plainName in it.text })) &&
+            plainName.length in 1..120 && plainTitle.length in 1..120 && !structure.containsMatchIn(plainName) &&
+            !structure.containsMatchIn(plainTitle))names[plainName]=plainTitle
+        if(agent!=null && draft.memory.isNotEmpty()) {
+            draft.reuseApproved(title)
+            draft.planProgress(fields,groups,name.takeIf { translateName })
+        }
+        draft.save(false)
+        translate(groups.flatten(),names,translated=translated,progress=progress,draft=draft)
+        draft.updateProgress(draft.units.keys)
+        progress("正在检查译名和格式…")
+        val completed=draft.assemble(role,selection)
         if(draft.failed.isNotEmpty()) {
             draft.save(false)
             throw TranslationFailure(draft.failed.values.first()+"（共 ${draft.failed.size} 段待修正）")
         }
-        fields.forEachIndexed { i,field->
-            val pieces=groups[i]
-            val result=pieces.joinToString("") { translated.getValue(it) }
-            if(pieces.size>1) {
-                val issue=TranslationBlock(field.title,field.text).problem(result,emptyMap())
-                if(issue!=null) {
-                    pieces.forEach { translated.remove(it) }
-                    throw TranslationFailure("${field.title} · $issue")
-                }
-            }
-            field.write(result)
-        }
+        if(!completed.containsAll(selection.intersect(availableCardParts(role))))throw TranslationFailure("仍有内容未翻译完成。")
         return role
     }
 
     companion object {
-        fun create(options:TranslationOptions,settings:JSONObject,transport:OkHttpClient):ChubTranslator {
+        fun create(options:TranslationOptions,settings:JSONObject,transport:OkHttpClient,useAgent:Boolean=false,
+            credentials:BaiduCredentials=BaiduCredentials()):ChubTranslator {
+            if(options.baidu)return ChubTranslator(options,baidu=BaiduTranslation(options,transport,credentials)) {
+                _,_->error("百度翻译不使用对话接口")
+            }
             val config=JSONObject().put("url",settings.str("url")).put("model",options.model)
                 .put("api",CompletionApi.from(settings).id).put("stream",false).put("temperature",0).put("max_tokens",4096)
             val secret=settings.str("secret")
-            suspend fun request(system:String,input:String,update:((String)->Unit)?):String {
+            suspend fun <T> send(rows:JSONArray,stream:Boolean,tools:JSONArray?,read:(okhttp3.Call)->T):T {
                 if(options.model.isBlank())throw TranslationFailure("还没选择翻译模型，请在翻译设置中选择模型。")
-                val rows=JSONArray().put(JSONObject().put("role","system").put("content",system))
-                    .put(JSONObject().put("role","user").put("content",input))
                 return withContext(Dispatchers.IO) {
                     val key=Vault.decrypt(secret)
-                    val call=try { Model.request(config.copyJson().put("stream",update!=null),key,rows,transport) }
+                    val call=try { Model.request(config.copyJson().put("stream",stream),key,rows,transport,tools) }
                         catch(_:IllegalArgumentException){throw TranslationFailure("翻译接口地址或参数无效，请检查兼容接口设置。")}
                     call.timeout().timeout(120,TimeUnit.SECONDS)
                     suspendCancellableCoroutine { continuation->
                         continuation.invokeOnCancellation { call.cancel() }
                         continuation.resumeWith(runCatching {
-                            try {
-                                Model.readAll(call,onFinish={reason->
-                                    when(reason) {
-                                        "length","max_tokens"->throw OutputLimit()
-                                        "content_filter"->throw TranslationFailure("接口拒绝返回译文，原卡已保留。")
-                                    }
-                                },strictStream=update!=null){update?.invoke(it)}.first().content
-                            }
+                            try { read(call) }
                             catch(e:Model.ResponseError){throw e}
                             catch(_:IllegalStateException){throw TranslationFailure("接口没有返回可用的译文，请检查模型和接口类型。")}
                         })
                     }
                 }
             }
-            return ChubTranslator(options,streaming={system,input,update->request(system,input,update)}) {
+            suspend fun request(system:String,input:String,update:((String)->Unit)?):String {
+                val rows=JSONArray().put(JSONObject().put("role","system").put("content",system))
+                    .put(JSONObject().put("role","user").put("content",input))
+                return send(rows,update!=null,null) { call->
+                    Model.readAll(call,onFinish={reason->
+                        when(reason) {
+                            "length","max_tokens"->throw OutputLimit()
+                            "content_filter"->throw TranslationFailure("接口拒绝返回译文，原卡已保留。")
+                        }
+                    },strictStream=update!=null){update?.invoke(it)}.first().content
+                }
+            }
+            val agent=if(useAgent && CompletionApi.from(config)==CompletionApi.CHAT)CardFillAgent(options) { messages,tools,emit->
+                send(messages,true,tools) { call->Model.readToolCalls(call,emit) }
+            } else null
+            return ChubTranslator(options,streaming={system,input,update->request(system,input,update)},agent=agent) {
                 system,input->request(system,input,null)
             }
         }

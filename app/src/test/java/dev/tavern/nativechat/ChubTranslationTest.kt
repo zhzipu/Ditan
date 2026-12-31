@@ -13,6 +13,111 @@ import org.junit.Test
 import java.util.Locale
 
 class ChubTranslationTest {
+    @Test fun chineseNamesAllowEditionsAndProtectedMarkupButNotForeignAliases() {
+        for(target in listOf("zh","zh-Hans","zh-Hant","zh-CN","zh-TW")) {
+            for(value in listOf("Alice","爱丽丝 (Alice)","アリス","앨리스","Алиса","Alice 的冒险"))
+                assertFalse(value,validCharacterName(target,"Alice",value))
+            assertTrue(validCharacterName(target,"**Alice** v2","**艾莉丝** v2"))
+            assertTrue(validCharacterName(target,"<b>Alice</b> {{user}}","<b>愛麗絲</b> {{user}}"))
+            assertTrue(validCharacterName(target,"{{char}}","{{char}}"))
+        }
+        assertTrue(validCharacterName("en","爱丽丝","Alice"))
+    }
+
+    @Test fun staleNameAndFirstForeignReplyAreReplacedBeforeTheGreeting()=runBlocking {
+        val role=Cards.parse("""{"name":"Lina","first_mes":"Lina: Hello {{user}}"}""".encodeToByteArray(),"visitor")
+        val draft=CardTranslationDraft().apply {
+            title="Lina"
+            translations[TranslationBlock("角色名称","Lina")]="Lina"
+            names["Lina"]="Lina"
+        }
+        var calls=0
+        val translator=ChubTranslator(TranslationOptions(target="zh")){system,input->
+            assertTrue("transliterate" in system)
+            val data=JSONObject(input)
+            when(++calls) {
+                1->"""{"texts":{"0":"Lina"}}"""
+                2->{
+                    assertEquals(CHINESE_NAME_REQUIRED,data.getJSONObject("corrections").str("0"))
+                    """{"texts":{"0":"莉娜"}}"""
+                }
+                else->{
+                    assertEquals("莉娜",data.getJSONObject("glossary").str("Lina"))
+                    """{"texts":{"0":"莉娜：你好 {{user}}"}}"""
+                }
+            }
+        }
+        val result=translator.card(role,"Lina",draft){}
+        assertEquals(3,calls)
+        assertEquals("莉娜",result.name())
+        assertEquals("莉娜：你好 {{user}}",result.profile().str("first_mes"))
+    }
+
+    @Test fun invalidTitleDoesNotBlockOtherPreviewsOrBecomeACompletedName()=runBlocking {
+        val good=ChubEntry("a/good","Alice")
+        val bad=ChubEntry("a/bad","Lina")
+        val t=ChubTranslator(TranslationOptions(target="zh")){_,input->
+            val obj=JSONObject(input)
+            if(obj.getJSONObject("texts").length()==2) {
+                assertEquals("[0,1]",obj.getJSONArray("titleIds").toString())
+                """{"texts":{"0":"爱丽丝","1":"Lina"}}"""
+            } else """{"texts":{"0":"莉娜 (Lina)"}}"""
+        }
+        val received=mutableListOf<String>()
+        val error=runCatching { t.listing(listOf(good,bad)){_,row->received.add(row.title)} }.exceptionOrNull()
+        assertTrue(error is TranslationFailure)
+        assertEquals(listOf("爱丽丝"),received)
+        val role=Cards.parseRole("""{"name":"Lina","description":""}""".encodeToByteArray())
+        val draft=CardTranslationDraft()
+        val failure=runCatching { t.card(role,draft=draft){} }.exceptionOrNull()
+        assertTrue(failure is TranslationFailure && CHINESE_NAME_REQUIRED in failure.hint)
+        assertNull(draft.title)
+        assertEquals("Lina",role.name())
+    }
+
+    @Test fun selectionRestrictsInputAndNameContextAndLeavesOtherFieldsIntact()=runBlocking {
+        val role=Cards.parse("""{"name":"Lina","description":"private description","first_mes":"Hello {{user}}",
+            "alternate_greetings":["private alternate"],"personality":"private personality","scenario":"private scenario",
+            "mes_example":"private example","system_prompt":"private prompt","creator_notes":"private note"}"""
+            .encodeToByteArray(),"visitor")
+        role.put("world",JSONArray().put(JSONObject().put("content","private lore").put("key","secret")))
+        val requests=mutableListOf<String>()
+        val translator=ChubTranslator(TranslationOptions(target="zh")){_,input->
+            requests.add(input)
+            assertFalse(input.contains("private"))
+            if(input.contains("Hello"))"""{"texts":{"0":"你好 {{user}}"}}""" else """{"texts":{"0":"莉娜"}}"""
+        }
+        val onlyGreeting=translator.card(role,"缓存名称",selection=setOf(CardPart.GREETING)){}
+        assertEquals("Lina",onlyGreeting.name())
+        assertFalse(requests.single().contains("Lina"))
+        assertFalse(requests.single().contains("缓存名称"))
+        assertEquals("你好 {{user}}",onlyGreeting.profile().str("first_mes"))
+        assertEquals(role.list("world").toString(),onlyGreeting.list("world").toString())
+        val onlyName=translator.card(role,selection=setOf(CardPart.NAME)){}
+        assertEquals("莉娜",onlyName.name())
+        assertEquals("Hello {{user}}",onlyName.profile().str("first_mes"))
+        assertFalse(requests.last().contains("Hello"))
+        assertTrue(runCatching { translator.card(role,selection=emptySet()){} }.exceptionOrNull() is TranslationFailure)
+        assertEquals(2,requests.size)
+    }
+
+    @Test fun worldOnlyTranslatesTextAndKeepsKeysAndProfile()=runBlocking {
+        val source=Cards.parse("""{"name":"Lina","description":"Untouched"}""".encodeToByteArray(),"visitor")
+        source.put("world",JSONArray().put(JSONObject().put("comment","City").put("content","A port").put("key","PORT_KEY")))
+        val translator=ChubTranslator(TranslationOptions(target="zh")){_,input->
+            assertFalse(input.contains("PORT_KEY"))
+            assertFalse(input.contains("Untouched"))
+            assertFalse(input.contains("Lina"))
+            """{"texts":{"0":"城市","1":"港口"}}"""
+        }
+        val result=translator.card(source,selection=setOf(CardPart.WORLD)){}
+        assertEquals(source.profile().toString(),result.profile().toString())
+        val row=result.list("world").single()
+        assertEquals("城市",row.str("comment"))
+        assertEquals("港口",row.str("content"))
+        assertEquals("PORT_KEY",row.str("key"))
+    }
+
     @Test fun malformedSectionDoesNotBlockOthersOrOverwriteOriginal()=runBlocking {
         val source=Cards.parse("""{"name":"Lina","first_mes":"Hello {{user}}","description":"At the beach"}"""
             .encodeToByteArray(),"u")

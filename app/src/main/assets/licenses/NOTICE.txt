@@ -1,7 +1,12 @@
-地摊 (Ditan) 0.1.1
+地摊 (Ditan)
 Copyright (c) 2026 zhzipu and contributors
-SPDX-License-Identifier: AGPL-3.0-only
-Corresponding source: https://github.com/zhzipu/Ditan/tree/v0.1.1
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
+Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+Original Ditan work is provided under the MIT + No Capture License (MITNC-1.1).
+The complete terms are in LICENSE in the source tree and assets/licenses/Ditan.txt in the APK.
+Project: https://github.com/zhzipu/Ditan
+License template: https://github.com/the-shop/mitnc/blob/v1.1/LICENSE
 
 SillyTavern is the upstream compatibility reference for card and preset formats,
 prompt processing and World Info. This is an independent Android application.

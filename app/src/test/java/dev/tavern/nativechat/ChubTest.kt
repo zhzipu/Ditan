@@ -23,6 +23,7 @@ class ChubTest {
             val input=buffer.readUtf8()
             assertFalse(input.contains("private-"))
             val body=JSONObject(input)
+            assertEquals("browser-model",body.str("model"))
             assertFalse(body.has("web_search_options"))
             val messages=body.getJSONArray("messages")
             assertEquals(2,messages.length())
@@ -32,7 +33,7 @@ class ChubTest {
                 .body("""{"choices":[{"message":{"content":"ok"}}]}""".toResponseBody("application/json".toMediaType()))
                 .build()
         }.build()
-        assertEquals("ok",ChubLabels.request(settings,http,listOf("Starlight")))
+        assertEquals("ok",ChubLabels.request(settings,http,listOf("Starlight"),"browser-model"))
     }
 
     @Test fun tagSearchFiltersAndPages() {

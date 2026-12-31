@@ -11,10 +11,16 @@ internal object CardTranslationSkill {
     }
 
     val tags get()=sections.getValue("Tags")
+    fun agent(options:TranslationOptions)=language(options)+"\n"+sections.getValue("Agent")
+
+    private fun language(options:TranslationOptions)=buildString {
+        append(sections.getValue("Language")
+            .replace("%source%",options.source.ifBlank { "the detected language" }).replace("%target%",options.target))
+        if(options.target.startsWith("zh",true))append("\n"+sections.getValue("Chinese names"))
+    }
 
     fun prompt(options:TranslationOptions,card:Boolean,passage:Boolean,repair:Boolean)=buildList {
-        add(sections.getValue("Language").replace("%source%",options.source.ifBlank { "the detected language" })
-            .replace("%target%",options.target))
+        add(language(options))
         if(card) {
             add(sections.getValue("Card"))
             add(sections.getValue(if(passage)"Passage" else "Batch"))

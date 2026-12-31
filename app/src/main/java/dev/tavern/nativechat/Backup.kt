@@ -101,6 +101,7 @@ internal class Backup private constructor(
                 .put("profile",JSONObject().put("name",src.getString("name")))
                 .put("world",JSONArray()).put("rules",JSONArray()).put("scripts",JSONArray())
             for((part,keys) in cardKeys) if(part in selected) copyFields(src,role,keys)
+            if(Part.CARDS in selected)role.remove(TRANSLATION_STATE)
             require(role.name().isNotBlank())
             role.records("world")
             role.records("rules")

@@ -39,10 +39,16 @@ import java.util.*
 }
 
 @Composable fun Form(vm:Tavern,title:String,save:()->Unit,actions:@Composable RowScope.()->Unit={},
+    floatingAction:(@Composable ()->Unit)?=null,
     body:@Composable ColumnScope.()->Unit) {
     Column {
         Heading(vm,title) { actions();TextButton(save,enabled=!vm.busy) { Text("保存") } }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp,10.dp,20.dp,32.dp),verticalArrangement=Arrangement.spacedBy(14.dp),content=body)
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(20.dp,10.dp,20.dp,if(floatingAction==null)32.dp else 96.dp),
+                verticalArrangement=Arrangement.spacedBy(14.dp),content=body)
+            if(floatingAction!=null)Box(Modifier.align(Alignment.BottomCenter).padding(bottom=18.dp)){floatingAction()}
+        }
     }
 }
 
@@ -243,14 +249,43 @@ private fun RelayBanner(onOpenFailed:()->Unit) {
     var translationOpen by remember { mutableStateOf(false) }
     var applied by remember { mutableStateOf<CardTranslationTask?>(null) }
     val task=if(fresh)null else vm.cardTranslations.find(vm.role.str("id"))
+    var clear by remember { mutableStateOf(false) }
+    var saveWithoutRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var greetings by remember { mutableStateOf<List<String>?>(null) }
+    val savedTranslation=!fresh && vm.role.has(TRANSLATION_STATE)
+    fun openTranslation() {
+        val appliedTask=applied
+        if(task?.running!=true && appliedTask!=null && appliedTask.applyProfile(appliedTask.original.profile()).toString()!=data.toString())
+            vm.notice="请先保存手动修改，再继续翻译。"
+        else translationOpen=true
+    }
     var remove by remember { mutableStateOf(false) }
-    Form(vm,if(fresh)"新建角色" else "角色设定",{
+    fun submit(start:Boolean) {
+        fun commit() {
+            if(fresh) vm.add(data)
+            else if(!start) vm.saveProfile(data,applied) { applied=null }
+            else {
+                val options=JSONObject().put("profile",data).greetings(vm.settings.str("user"))
+                if(options.size>1)greetings=options else vm.saveProfile(data,applied,newGreeting=0)
+            }
+        }
         if (data.str("name").isBlank()) vm.notice="请填写角色名称"
-        else if(fresh) vm.add(data)
-        else vm.saveProfile(data,applied)
-    },actions={
-        if(!fresh)TranslationButton("翻译整张角色卡",!vm.busy && applied==null,task!=null){translationOpen=true}
-    }) {
+        else if(applied!=null && task!=null && task!==applied) {
+            if(task.running)translationOpen=true else saveWithoutRetry=::commit
+        }
+        else commit()
+    }
+    Form(vm,if(fresh)"新建角色" else "角色设定",{submit(false)},actions={
+        if(!fresh)TranslationButton("翻译角色卡",!vm.busy && applied?.result==null,task!=null,::openTranslation)
+    },floatingAction=if(fresh)null else ({
+        Button({submit(true)},enabled=!vm.busy,modifier=Modifier.heightIn(min=54.dp),
+            elevation=ButtonDefaults.buttonElevation(defaultElevation=6.dp,pressedElevation=2.dp),
+            contentPadding=PaddingValues(horizontal=26.dp,vertical=12.dp)) {
+            Icon(I.AddComment,null,Modifier.size(21.dp))
+            Spacer(Modifier.width(9.dp))
+            Text("新会话",fontSize=16.sp,fontWeight=FontWeight.SemiBold)
+        }
+    })) {
         val pick=LocalPickFile.current
         val save=LocalSaveFile.current
         if(!fresh) Row(verticalAlignment=Alignment.CenterVertically) {
@@ -258,12 +293,20 @@ private fun RelayBanner(onOpenFailed:()->Unit) {
             TextButton({pick("avatar")}){Text("更换头像")}
             TextButton({save("role")}){Text("导出角色卡")}
         }
-        if(firstChat && applied==null)Note("角色已加入角色库。可先编辑或翻译，点击「保存」后开始第一段对话。直接返回会保留角色，放弃本次编辑。")
-        if(applied!=null)Note(if(firstChat)"译文已填入。点击「保存」后将使用翻译后的开场白开始第一段对话。"
-            else "译文已填入。点击「保存」将自动新建对话，原对话保留在历史中。返回可放弃本次编辑。")
-        else if(task!=null)Row(verticalAlignment=Alignment.CenterVertically) {
+        if(savedTranslation || applied!=null || task?.ready!=null) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                val pending=task?.remaining ?: vm.role.pendingTranslation()
+                if(pending.isNotEmpty() && task==applied)
+                    TextButton(::openTranslation,enabled=!vm.busy){Text("继续翻译（${pending.size} 项待译）")}
+                Spacer(Modifier.weight(1f))
+                TextButton({clear=true},enabled=!vm.busy && task?.running!=true){Text("清空翻译",color=MaterialTheme.colorScheme.error)}
+            }
+        }
+        if(firstChat && applied==null)Note("角色已加入角色库。点「保存」保留修改，点「新会话」开始第一段对话。")
+        if(applied!=null)Note("译文已填入。点「保存」保留修改，已有对话保持不变。")
+        if(task!=null && task!==applied)Row(verticalAlignment=Alignment.CenterVertically) {
             Text(task.status,Modifier.weight(1f),color=Pine,fontSize=14.sp)
-            TextButton({translationOpen=true}){Text(if(task.result==null)"查看任务" else "查看译文")}
+            TextButton(::openTranslation){Text(if(task.result==null)"查看任务" else "查看译文")}
         }
         Note("可使用 {{char}} 和 {{user}} 代表角色和你的称呼。开场白只应用于新对话。")
         for ((k,label) in listOf("name" to "角色名称","description" to "角色描述","first_mes" to "开场白",
@@ -282,9 +325,28 @@ private fun RelayBanner(onOpenFailed:()->Unit) {
         }
         if(!fresh) TextButton(onClick={remove=true}) {Text("删除角色和对话",color=MaterialTheme.colorScheme.error)}
     }
-    if(translationOpen)ProfileTranslation(vm,data,task,{translationOpen=false}) {
+    if(translationOpen)ProfileTranslation(vm,applied?.original?.profile() ?: data,task,{translationOpen=false}) {
         applied=it
-        data=checkNotNull(it.result).profile().copyJson()
+        data=it.applyProfile(data)
+    }
+    saveWithoutRetry?.let { commit->
+        Confirm("只保存编辑页内容？","新的补译结果还没应用。确认将放弃这次补译进度，保留编辑页中的译文和手动修改。取消后可先查看补译结果。",
+            {saveWithoutRetry=null},commit)
+    }
+    greetings?.let { options->
+        GreetingPicker(options,{greetings=null},"开始后会保存当前设定，已有对话会保留在历史中。") { index->
+            vm.saveProfile(data,applied,newGreeting=index)
+        }
+    }
+    if(clear)Confirm("清空翻译？",if(savedTranslation)
+        "将立即恢复首次翻译前的角色设定和卡内世界书，之后的修改及翻译进度会丢失。已有对话和头像保留。"
+        else "将移除译文和翻译进度，恢复翻译前的设定。已有对话和头像保留。",{clear=false}) {
+        if(savedTranslation)vm.clearTranslation(vm.role.str("id")) { data=it;applied=null }
+        else if(task?.running!=true) {
+            applied?.let { data=it.original.profile().copyJson() }
+            applied=null
+            if(task!=null)vm.cardTranslations.remove(task)
+        }
     }
     if(remove) Confirm("删除角色？","该角色的所有聊天记录和插件配置都将删除。",{remove=false},vm::removeRole)
 }

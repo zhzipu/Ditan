@@ -1,6 +1,7 @@
 package dev.tavern.nativechat
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.core.net.toUri
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -48,7 +49,7 @@ internal fun ChubPage(vm:Tavern,
     var translationOpen by rememberSaveable { mutableStateOf(false) }
     val locale=LocalConfiguration.current.locales[0]
     val options=vm.chubTranslation.resolved(vm.settings,locale)
-    val translator=remember(options,vm.settings){vm.translator(options)}
+    val translator=remember(options,vm.settings,vm.baiduCredentials){vm.translator(options)}
     val cache=vm.chubPreviews
     val previews=remember(options.copy(enabled=false),cache.generation){mutableStateMapOf<ChubEntry,ChubEntry>()}
     var translating by remember { mutableStateOf(false) }
@@ -56,7 +57,9 @@ internal fun ChubPage(vm:Tavern,
     var translationRetry by remember { mutableIntStateOf(0) }
     val labels=vm.chubLabels
     val query=ChubQuery(search,sort,page,filters,tags)
+    val home=remember { ChubQuery() }
     val list=rememberLazyListState()
+    val chipScroll=rememberScrollState()
     var selected by remember { mutableStateOf<ChubEntry?>(null) }
     var linkedPath by remember { mutableStateOf<String?>(null) }
     // A short, screen-local history lets Back/Next return to the same ranking.
@@ -75,6 +78,22 @@ internal fun ChubPage(vm:Tavern,
         }
         return
     }
+    fun back() {
+        if(vm.busy)return
+        if(query==home && text.isEmpty() && linkedPath==null) {
+            vm.back()
+            return
+        }
+        focus.clearFocus()
+        linkedPath=null
+        text=""
+        search=home.search
+        sort=home.sort
+        page=home.page
+        filters=home.filters
+        tags=home.tags
+    }
+    BackHandler { back() }
     val imported=remember(vm.roles){vm.roles.mapNotNull { it.str("chubPath").ifBlank { null } }.toSet()}
     fun browse(url:String) {
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,url.toUri())) }
@@ -118,8 +137,11 @@ internal fun ChubPage(vm:Tavern,
             linkedPath=null
         }
     }
-    LaunchedEffect(query,refresh){list.scrollToItem(0)}
-    LaunchedEffect(query,results,refresh) {
+    LaunchedEffect(query,refresh){
+        list.scrollToItem(0)
+        if(query==home)chipScroll.scrollTo(0)
+    }
+    LaunchedEffect(query,results,refresh,options.engine,options.model,vm.baiduCredentials) {
         labels.translate(tags.include+tags.exclude+results?.rows.orEmpty().flatMap { it.tags })
     }
     // Clearing the cache should not immediately trigger a paid translation of the same page.
@@ -141,7 +163,7 @@ internal fun ChubPage(vm:Tavern,
     }
     CompositionLocalProvider(LocalChubLabels provides labels) {
         Column(Modifier.fillMaxSize()) {
-            Heading(vm,"角色卡浏览器",if(translating)"正在翻译名称和简介…" else "Chub · 公开角色") {
+            Heading(vm,"角色卡浏览器",if(translating)"正在翻译名称和简介…" else "Chub · 公开角色",onBack=::back) {
                 TextButton(onClick={focus.clearFocus();accountPage=true}) {
                     Text(if(results?.accountVisible==true)"账号" else "登录")
                 }
@@ -154,7 +176,7 @@ internal fun ChubPage(vm:Tavern,
                     if(text.isNotEmpty())SmallAction(I.Close,"清空",true){text="";submit()}
                     SmallAction(I.Search,"搜索",true,::submit)
                 }},keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={submit()}))
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=4.dp),
+            Row(Modifier.fillMaxWidth().horizontalScroll(chipScroll).padding(horizontal=16.dp,vertical=4.dp),
                 horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 FilterChip(filters!=ChubFilters(),{focus.clearFocus();filterOpen=true},label={Text("筛选")},
                     leadingIcon={Icon(Icons.Rounded.Tune,null,Modifier.size(17.dp))})
@@ -219,7 +241,7 @@ internal fun ChubPage(vm:Tavern,
                 TextButton({page++},enabled=current?.next==true){Text("下一页")}
             }
         }
-        if(translationOpen)TranslationDialog(vm,locale){translationOpen=false}
+        if(translationOpen)TranslationDialog(vm,locale,TranslationScope.BROWSER){translationOpen=false}
         if(filterOpen)ChubFilterDialog(filters,{filterOpen=false}) {filters=it;page=1;filterOpen=false}
         if(tagsOpen)ChubTagDialog(tags,reader,{tagsOpen=false},::applyTags)
         selected?.let { entry ->

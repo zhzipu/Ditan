@@ -46,10 +46,12 @@ internal class ChubPreviewCache(context:Context):SQLiteOpenHelper(context.applic
     suspend fun byPath(options:TranslationOptions,path:String):Pair<ChubEntry,ChubEntry>? = access {
         readableDatabase.rawQuery("""SELECT title,description,translatedTitle,translatedDescription
             FROM previews WHERE path=? AND source=? AND target=? AND model=?""",
-            arrayOf(path,options.source,options.target,options.model)).use { cursor->
+            arrayOf(path,options.source,options.target,options.cacheKey)).use { cursor->
             if(!cursor.moveToFirst())return@use null
             val original=ChubEntry(path,cursor.getString(0),cursor.getString(1))
-            original to original.copy(title=cursor.getString(2),description=cursor.getString(3))
+            val title=cursor.getString(2)
+            if(!validCharacterName(options.target,original.title,title))return@use null
+            original to original.copy(title=title,description=cursor.getString(3))
         }
     }
 
@@ -58,12 +60,14 @@ internal class ChubPreviewCache(context:Context):SQLiteOpenHelper(context.applic
         val found=mutableMapOf<String,Hit>()
         if(originals.isNotEmpty()) {
             val paths=originals.keys.joinToString(","){"?"}
-            val args=arrayOf(options.source,options.target,options.model,*originals.keys.toTypedArray())
+            val args=arrayOf(options.source,options.target,options.cacheKey,*originals.keys.toTypedArray())
             readableDatabase.rawQuery("""SELECT path,title,description,translatedTitle,translatedDescription
                 FROM previews WHERE source=? AND target=? AND model=? AND path IN ($paths)""",args).use { cursor->
                 while(cursor.moveToNext()) {
                     val entry=originals.getValue(cursor.getString(0))
-                    found[entry.path]=Hit(cursor.getString(3).takeIf { cursor.getString(1)==entry.title },
+                    found[entry.path]=Hit(cursor.getString(3).takeIf {
+                        cursor.getString(1)==entry.title && validCharacterName(options.target,entry.title,it)
+                    },
                         cursor.getString(4).takeIf { cursor.getString(2)==entry.description })
                 }
             }
@@ -80,7 +84,7 @@ internal class ChubPreviewCache(context:Context):SQLiteOpenHelper(context.applic
                 db.transaction {
                     for((original,translated) in batch) {
                         execSQL("INSERT OR REPLACE INTO previews VALUES (?,?,?,?,?,?,?,?)",
-                            arrayOf(original.path,options.source,options.target,options.model,original.title,
+                            arrayOf(original.path,options.source,options.target,options.cacheKey,original.title,
                                 original.description,translated.title,translated.description))
                     }
                 }

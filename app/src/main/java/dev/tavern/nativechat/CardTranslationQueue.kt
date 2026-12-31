@@ -33,10 +33,17 @@ class CardTranslationService:Service() {
 }
 
 internal class CardTranslationTask(val id:String,val original:JSONObject,val saved:String,
-    val options:TranslationOptions) {
+    val options:TranslationOptions,val selection:Set<CardPart> = availableCardParts(original),
+    val requested:Set<CardPart> = selection) {
     fun matches(current:JSONObject):Boolean {
         val snapshot=current.toString()
         return snapshot==original.toString() || snapshot==saved
+    }
+    fun applyProfile(current:JSONObject):JSONObject {
+        val translated=checkNotNull(ready).profile()
+        val merged=current.copyJson()
+        for(part in completed)if(part!=CardPart.WORLD)merged.put(part.key,translated.opt(part.key))
+        return merged.copyJson()
     }
     val draft=CardTranslationDraft()
     @Volatile var removed=false
@@ -46,12 +53,24 @@ internal class CardTranslationTask(val id:String,val original:JSONObject,val sav
     var progress by mutableStateOf("")
     var error by mutableStateOf("")
     var result by mutableStateOf<JSONObject?>(null)
+    private var partial by mutableStateOf<JSONObject?>(null)
+    private var verified by mutableStateOf(emptySet<CardPart>())
+    val ready get()=result ?: partial
+    val completed get()=if(result!=null)selection else verified
+    val remaining get()=selection-completed
+    fun recover() {
+        val card=translationSource(original)
+        verified=draft.assemble(card,selection,requested)
+        if(verified==selection)result=card
+        else partial=card.takeIf { verified.isNotEmpty() }
+    }
     var job:Job?=null
     fun cancel() { paused=true;job?.cancel() }
-    val title get()=result?.name() ?: original.name()
+    val title get()=ready?.name() ?: original.name()
     val status get()=when {
         running->progress
         result!=null->"翻译完成"
+        ready!=null->"已完成 ${completed.size}/${selection.size} 项，${remaining.size} 项待译"
         error.isNotEmpty()->"翻译失败"
         else->"已暂停"
     }
@@ -75,7 +94,7 @@ internal class CardTranslationQueue(private val app:Context,private val scope:Co
     fun find(id:String)=tasks.find { it.id==id }
 
     fun remove(task:CardTranslationTask) {
-        if(!task.running)discard(setOf(task.id))
+        if(!task.running && find(task.id)===task)discard(setOf(task.id))
     }
 
     fun discard(ids:Set<String>) {
@@ -87,21 +106,30 @@ internal class CardTranslationQueue(private val app:Context,private val scope:Co
         }
     }
 
-    fun start(role:JSONObject,profile:JSONObject,translator:ChubTranslator,resume:Boolean=false):Boolean {
+    fun start(role:JSONObject,profile:JSONObject,translator:ChubTranslator,resume:Boolean=false,
+        selection:Set<CardPart>?=null,library:List<JSONObject> = emptyList()):Boolean {
         val id=role.getString("id")
         val existing=find(id)
         if(existing?.running==true || existing?.result!=null)return true
         val options=translator.options.copy(enabled=false)
-        val source=translationSource(role,profile)
+        val current=translationSource(role,profile)
+        val previous=existing?.takeIf { resume && it.matches(current) }
+        val source=previous?.original ?: current
+        val available=availableCardParts(source)
+        val pending=previous?.remaining ?: role.pendingTranslation().intersect(available)
+        val selected=selection?.toSet() ?: pending.ifEmpty { available }
+        require(selected.isNotEmpty())
         val path=role.str("chubPath")
         if(existing==null && tasks.size>=4)return false
-        val task=if(existing!=null && existing.options==options &&
-            (existing.original.toString()==source.toString() || resume && existing.matches(source)))
-            existing
-        else {
-            if(existing!=null)remove(existing)
-            CardTranslationTask(id,source,translationSource(role).toString(),options).also { tasks.add(it) }
+        val combined=(previous?.selection ?: pending)+selected
+        val task=CardTranslationTask(id,source,translationSource(role).toString(),options,combined,selected)
+        if(previous!=null)task.inherit(previous) else task.resumeSaved(role)
+        // Replace the checkpoint atomically on the next store.save, without a delete gap.
+        if(existing!=null) {
+            existing.removed=true
+            tasks.remove(existing)
         }
+        tasks.add(task)
         if(tasks.none { it.running }) {
             foregroundUnavailable=try {
                 ContextCompat.startForegroundService(app,service)
@@ -113,6 +141,7 @@ internal class CardTranslationQueue(private val app:Context,private val scope:Co
         task.progress="等待翻译"
         task.error=""
         task.draft.save={live->store.save(task,live)}
+        task.draft.checkpoint={block->store.save(task,segment=block)}
         task.draft.wait={ms->waitForConnection(app,ms,{task.paused}){task.progress="网络断开，正在等待恢复…"}}
         task.job=scope.launch {
             try {
@@ -120,21 +149,29 @@ internal class CardTranslationQueue(private val app:Context,private val scope:Co
                 worker.withLock {
                     saved.await().getOrThrow()
                     task.progress="正在准备翻译…"
-                    val cached=if(path.isBlank())null else try {
+                    val cached=if(path.isBlank() || CardPart.NAME !in selected)null else try {
                         cache?.byPath(options,path)?.takeIf { it.first.title==task.original.name() }?.second?.title
                     } catch(_:android.database.sqlite.SQLiteException){null}
-                    task.result=withContext(Dispatchers.Default) {
-                        translator.card(task.original,cached,task.draft){task.progress=it}
+                    val translated=withContext(Dispatchers.Default) {
+                        if(translator.usesAgent && previous==null)task.readApproved(role,library)
+                        translator.card(task.original,cached,task.draft,selected){task.progress=it}
                     }
+                    if(selected==combined)task.result=translated
                 }
             } catch(e:CancellationException){throw e}
             catch(e:Exception){task.error=translationMessage(e)}
             finally {
                 withContext(NonCancellable) {
-                    try { withContext(Dispatchers.IO) { store.save(task) } }
+                    try { withContext(Dispatchers.IO) {
+                        if(task.result==null)task.recover()
+                        store.save(task)
+                    } }
                     catch(_:android.database.sqlite.SQLiteException) { task.error="无法保存进度，请检查本机存储空间。" }
                 }
                 task.draft.report={}
+                task.draft.checkpoint={}
+                task.draft.units.clear()
+                task.draft.memory.clear()
                 task.running=false
                 task.job=null
                 if(tasks.none { it.running }) {

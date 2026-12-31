@@ -100,7 +100,7 @@ object Model {
             .post(data.toString().toRequestBody("application/json".toMediaType())).build())
     }
 
-    fun request(config: JSONObject, key: String, rows: JSONArray, transport:OkHttpClient=client): Call {
+    fun request(config: JSONObject, key: String, rows: JSONArray, transport:OkHttpClient=client,tools:JSONArray?=null): Call {
         val api = CompletionApi.from(config)
         val body = api.putPrompt(JSONObject(),rows).put("model",config.getString("model"))
             .put("temperature",config.optDouble("temperature",0.8))
@@ -113,6 +113,7 @@ object Model {
             if(config.optDouble(k,default)!=default) body.put(k,config.get(k))
         }
         if(api==CompletionApi.CHAT) {
+            if(tools!=null)body.put("tools",tools).put("tool_choice","required")
             for(k in listOf("reasoning_effort","verbosity")) if(config.str(k) !in listOf("","auto","default")) body.put(k,config.str(k))
             if(config.optBoolean("enable_web_search"))body.put("web_search_options",JSONObject())
         } else if(!body.has("max_tokens")) body.put("max_tokens",CompletionApi.defaultTextLimit)
@@ -121,6 +122,12 @@ object Model {
         val req = authorized(endpoint(config.getString("url"),api),key)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
         return transport.newCall(req.build())
+    }
+
+    internal fun readToolCalls(call:Call,emit:(JSONObject)->Unit) = call.execute().use { response->
+        requireSuccess(response.code,response)
+        val body=response.body ?: throw java.io.EOFException()
+        CardToolStream(emit).read(body)
     }
 
     fun part(raw: String): String {

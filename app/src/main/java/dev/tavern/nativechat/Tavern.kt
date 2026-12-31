@@ -7,6 +7,7 @@ import android.net.Uri
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import androidx.compose.runtime.*
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
@@ -32,23 +33,68 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
         private set
     private var library by mutableStateOf(JSONObject())
     val roles get() = library.list("roles")
-    val role get() = roles.first()
+    // Browsing a profile must not promote its chat to "上次对话".
+    private var profileId by mutableStateOf<String?>(null)
+    val role:JSONObject get() {
+        val all=roles
+        val id=profileId
+        return if(screen==Screen.Profile && id!=null)all.first { it.str("id")==id } else all.first()
+    }
     val settings get() = library.getJSONObject("settings")
     private val translationPrefs by lazy {
         app.getSharedPreferences("chub_translation",android.content.Context.MODE_PRIVATE)
     }
     internal var chubTranslation by mutableStateOf(TranslationOptions.load(translationPrefs))
         private set
-    internal fun saveChubTranslation(value:TranslationOptions) {
-        value.save(translationPrefs)
-        chubTranslation=value
+    // Snapshot the former shared options before either settings dialog can change them.
+    private val cardTranslationPrefs=app.getSharedPreferences("card_translation_options",android.content.Context.MODE_PRIVATE).also {
+        if(!it.contains("engine"))chubTranslation.copy(enabled=false).save(it)
     }
-    internal fun translator(value:TranslationOptions)=ChubTranslator.create(value,settings,transport)
+    internal var cardTranslation by mutableStateOf(TranslationOptions.load(cardTranslationPrefs))
+        private set
+    internal var baiduCredentials by mutableStateOf(BaiduCredentials(
+        translationPrefs.getString("baiduAppId","").orEmpty(),translationPrefs.getString("baiduSecret","").orEmpty()))
+        private set
+    internal fun saveTranslation(scope:TranslationScope,value:TranslationOptions,credentials:BaiduCredentials=baiduCredentials) {
+        if(credentials!==baiduCredentials) {
+            translationPrefs.edit {
+                putString("baiduAppId",credentials.appId)
+                putString("baiduSecret",credentials.encrypted)
+            }
+            baiduCredentials=credentials
+        }
+        when(scope) {
+            TranslationScope.BROWSER->{
+                value.save(translationPrefs)
+                chubTranslation=value
+            }
+            TranslationScope.CARD->{
+                cardTranslation=value.copy(enabled=false)
+                cardTranslation.save(cardTranslationPrefs)
+            }
+        }
+    }
+    internal var cardAgent by mutableStateOf(translationPrefs.getBoolean("cardAgent",false))
+        private set
+    internal fun useCardAgent(enabled:Boolean) {
+        cardAgent=enabled
+        translationPrefs.edit { putBoolean("cardAgent",enabled) }
+    }
+    internal fun translator(value:TranslationOptions,agent:Boolean=false)=
+        ChubTranslator.create(value,settings,transport,agent,baiduCredentials)
+    internal suspend fun testBaidu(value:TranslationOptions,credentials:BaiduCredentials) {
+        BaiduApi(value.copy(source="en",target="zh-Hans"),transport,credentials)
+            .send(listOf("Hello"),"只返回译文。")
+    }
     internal val chubPreviews=ChubPreviewCache(app)
     internal val cardTranslations=CardTranslationQueue(app,viewModelScope,chubPreviews)
     internal val chubLabels by lazy {
-        ChubLabels(app.getSharedPreferences("chub_tag_translations",android.content.Context.MODE_PRIVATE)) {
-            ChubLabels.request(settings,transport,it)
+        ChubLabels(app.getSharedPreferences("chub_tag_translations",android.content.Context.MODE_PRIVATE)) { tags->
+            val options=chubTranslation
+            if(options.baidu) {
+                val values=translator(options.copy(source="",target="zh-Hans")).previews(tags)
+                JSONObject().also { obj->values.forEachIndexed { i,value->obj.put(i.toString(),value) } }.toString()
+            } else ChubLabels.request(settings,transport,tags,options.model)
         }
     }
     val currentPreset get()=Presets.active(settings,roles.firstOrNull()?.currentOrNull())
@@ -236,8 +282,8 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     private suspend fun refresh() {
         output = JSONObject()
-        if (roles.firstOrNull()?.currentOrNull()==null) return
-        output = withContext(Dispatchers.Default) { engine.run(role,settings) }
+        val active=roles.firstOrNull()?.takeIf { it.currentOrNull()!=null } ?: return
+        output = withContext(Dispatchers.Default) { engine.run(active,settings) }
         output.str("notice").takeIf { it.isNotEmpty() }?.let { notice = it }
     }
 
@@ -252,7 +298,10 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     fun openPage(page: Screen) {
         if(page==Screen.Model) { networkStatus=""; fetched=emptyList() }
-        if(page==Screen.Profile)creatingRole=screen==Screen.Library
+        if(page==Screen.Profile) {
+            profileId=null
+            creatingRole=screen==Screen.Library
+        }
         origin = screen
         screen = page
     }
@@ -273,41 +322,60 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     }
 
     internal fun openRoleProfile(id:String) {
-        if(busy)return
-        val selectedRole=roles.firstOrNull { it.str("id")==id } ?: return
+        if(busy || roles.none { it.str("id")==id })return
         creatingRole=false
-        origin=if(selectedRole.currentOrNull()==null)Screen.Library else Screen.Chat
-        selectBook("")
-        change(Screen.Profile) { next->
-            val all=next.list("roles").toMutableList()
-            val selected=all.first { it.str("id")==id }
-            all.remove(selected)
-            all.add(0,selected)
-            next.put("roles",JSONArray(all))
-        }
+        profileId=id
+        origin=screen
+        screen=Screen.Profile
     }
 
-    internal fun saveProfile(profile:JSONObject,applied:CardTranslationTask?)=task {
+    internal fun saveProfile(profile:JSONObject,applied:CardTranslationTask?,newGreeting:Int?=null,
+        onSaved:()->Unit={})=task {
         val edited=profile.copyJson()
+        val id=role.getString("id")
         val next=withContext(Dispatchers.Default) {
             val updated=library.copyJson()
-            val target=updated.list("roles").first()
+            val all=updated.list("roles").toMutableList()
+            val target=all.first { it.str("id")==id }
             if(applied!=null) {
                 check(target.str("id")==applied.id && applied.matches(translationSource(target))) {
                     "角色设定已变化，请重新翻译。"
                 }
-                target.put("world",checkNotNull(applied.result).getJSONArray("world"))
+                applied.recordOn(target)
             }
             target.put("profile",edited)
-            if(applied!=null || target.currentOrNull()==null)target.newChat(updated.getJSONObject("settings").str("user"))
+            if(newGreeting!=null) {
+                target.newChat(updated.getJSONObject("settings").str("user"),newGreeting)
+                if(target!==all.first()) {
+                    all.remove(target)
+                    all.add(0,target)
+                    updated.put("roles",JSONArray(all))
+                }
+            }
             updated
         }
         replace(next)
-        if(applied!=null) {
+        if(applied!=null)cardTranslations.discard(setOf(applied.id))
+        if(newGreeting!=null) {
             lastFailure=""
-            cardTranslations.remove(applied)
+            selectBook("")
+            screen=Screen.Chat
+            refresh()
+        } else {
+            onSaved()
+            if(screen==Screen.Chat || origin==Screen.Chat)refresh()
+            notice="保存成功"
         }
-        screen=Screen.Chat
+    }
+
+    internal fun clearTranslation(id:String,onRestored:(JSONObject)->Unit)=task {
+        check(role.str("id")==id && cardTranslations.find(id)?.running!=true) { "请先暂停翻译。" }
+        val next=withContext(Dispatchers.Default) {
+            library.copyJson().also { it.list("roles").first { card->card.str("id")==id }.restoreTranslation() }
+        }
+        replace(next)
+        cardTranslations.discard(setOf(id))
+        onRestored(role.profile().copyJson())
         refresh()
     }
 
@@ -351,8 +419,9 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     }
 
     fun add(profile:JSONObject) = task {
-        val card = Cards.parse(profile.toString().encodeToByteArray(), settings.str("user"))
+        val card = Cards.parseRole(profile.toString().encodeToByteArray())
         insert(card)
+        notice="保存成功"
     }
 
     internal fun importChub(download:ChubDownload)=task("导入失败：") {
@@ -366,8 +435,9 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
 
     private fun editImportedRole() {
         tab=LibraryTab.ROLES
+        profileId=null
         creatingRole=false
-        origin=Screen.Library
+        origin=if(screen==Screen.Chub)Screen.Chub else Screen.Library
         screen=Screen.Profile
     }
 
@@ -403,7 +473,7 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
     internal fun removeRoles(ids:Set<String>) = task {
         val removed=selectedRoles(ids)
         val chats=removed.flatMap { it.list("chats") }
-        val removingCurrent=role.str("id") in ids
+        val removingCurrent=roles.first().str("id") in ids
         // Chats, branches and message variants all live under their owning role.
         val next=JSONObject()
         for(key in library.keys())if(key!="roles")next.put(key,library.get(key))

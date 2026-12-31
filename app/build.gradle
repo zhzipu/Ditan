@@ -1,6 +1,28 @@
 apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
+// Package the same license that accompanies the source tree.
+abstract class ProjectLicenseAssets extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getLicenseFile()
+    @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+    @TaskAction void generate() {
+        def target = outputDir.file('licenses/Ditan.txt').get().asFile
+        target.parentFile.mkdirs()
+        target.bytes = licenseFile.get().asFile.bytes
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def licenseAssets = tasks.register("generate${variant.name.capitalize()}LicenseAssets", ProjectLicenseAssets) {
+            licenseFile.set(rootProject.file('LICENSE'))
+        }
+        variant.sources.assets.addGeneratedSourceDirectory(licenseAssets, { it.outputDir })
+    }
+}
+
 android {
     namespace 'dev.tavern.nativechat'
     compileSdk 37

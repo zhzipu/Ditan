@@ -3,9 +3,33 @@ package dev.tavern.nativechat
 // A blank label is used only for the browser's short, plain-text preview fragments.
 // Keep sections separate even when two speakers or fields have identical source text.
 internal data class TranslationBlock(val label:String,val source:String,val insideHtmlFence:Boolean=false,
-    val partOfLongSection:Boolean=false)
+    val partOfLongSection:Boolean=false,val previewTitle:Boolean=false) {
+    val isName get()=previewTitle || label.startsWith(CardPart.NAME.label)
+}
+
+// Card titles can contain edition numbers, perspective labels and protected markup.
+// Check the visible name only, including mixed results like "Alice（爱丽丝）".
+private val titleMetadata by lazy {
+    Regex("""(?i)(?<![a-z0-9])(?:v\d+(?:\.\d+)*|(?:any|male|female|fem)?pov|rpg|nsfw|sfw)(?![a-z0-9])""")
+}
+internal const val CHINESE_NAME_REQUIRED="角色姓名须使用中文汉字，请采用通行译名或音译，不附外文原名"
+internal fun validCharacterName(target:String,source:String,value:String):Boolean {
+    if(!target.startsWith("zh",true))return true
+    fun visible(text:String)=TranslationBlock("",text).safeContext().replace(titleMetadata,"")
+    val name=visible(value)
+    var han=false
+    var index=0
+    while(index<name.length) {
+        val cp=name.codePointAt(index)
+        if(Character.isIdeographic(cp))han=true
+        else if(Character.isLetter(cp))return false
+        index+=Character.charCount(cp)
+    }
+    return han || visible(source).none(Char::isLetter)
+}
 
 internal const val BLOCK_LIMIT=2600
+internal const val AGENT_LIMIT=1050
 private val lineBreak by lazy { Regex("""\r\n?|\n""") }
 private val listMarker by lazy { Regex("""(?m)^[ \t]*(?:[-+]|\d+[.)])(?=[ \t])""") }
 
@@ -28,6 +52,27 @@ private fun protectedRanges(text:String,insideHtmlFence:Boolean=false):List<IntR
         }
         add(start until offset)
     }
+}
+
+// Only these source ranges are editable by the card-filling tool. Keep even the
+// indentation and list prefixes outside the model's output.
+internal fun TranslationBlock.editableRanges():List<IntRange> = buildList {
+    val fixed=protectedRanges(source,insideHtmlFence)+listMarker.findAll(source).map { it.range }
+    var start=0
+    fun prose(end:Int) {
+        if(start>=end)return
+        val raw=source.substring(start,end)
+        val text=raw.trim()
+        if(text.any(Char::isLetter)) {
+            val from=start+raw.indexOf(text)
+            add(from until from+text.length)
+        }
+    }
+    for(span in fixed.sortedBy { it.first }) {
+        prose(span.first)
+        start=maxOf(start,span.last+1)
+    }
+    prose(source.length)
 }
 
 private fun visibleText(text:String,ranges:List<IntRange>)=buildString {
@@ -98,6 +143,16 @@ internal fun cardBlocks(label:String,text:String,limit:Int=BLOCK_LIMIT,insideHtm
     return chunks
 }
 
+// Keep the original keys for existing drafts. Subdivide only the work still owed
+// on a block, with a tighter budget for fields containing many editable spans.
+internal fun TranslationBlock.agentPieces():List<TranslationBlock> {
+    if(source.length<=600)return listOf(this)
+    val limit=if(editableRanges().size>10)600 else AGENT_LIMIT
+    if(source.length<=limit)return listOf(this)
+    val pieces=cardBlocks("$label · 小段",source,limit,insideHtmlFence)
+    return if(pieces.size>1)pieces else listOf(this)
+}
+
 internal fun TranslationBlock.needsTranslation()=label.isEmpty() ||
     visibleText(source,protectedRanges(source,insideHtmlFence)).any(Char::isLetter)
 
@@ -152,12 +207,20 @@ internal fun TranslationBlock.problem(value:String,glossary:Map<String,String>):
     val prose=visibleText(source,before)
     val output=visibleText(value,after)
     if(prose.any(Char::isLetter) && !output.any(Char::isLetter))return "译文缺少正文"
+    return missingTerm(prose,output,glossary)?.let { "角色名与术语表不一致，请使用 ${glossary[it]}" }
+}
+
+internal fun TranslationBlock.missingTermIn(value:String,glossary:Map<String,String>)=
+    missingTerm(visibleText(source,protectedRanges(source,insideHtmlFence)),
+        visibleText(value,protectedRanges(value,insideHtmlFence)),glossary)
+
+private fun missingTerm(prose:String,output:String,glossary:Map<String,String>):String? {
     for((name,translation) in glossary) {
         if(name==translation || translation in output || name !in prose)continue
         // Check unambiguous proper names, excluding occurrences inside URLs, macros or code.
-        if(name.first().isUpperCase() && name.length>=3 &&
+        if(name.length>=3 && name.first().isUpperCase() &&
             Regex("(?<![A-Za-z0-9])"+Regex.escape(name)+"(?![A-Za-z0-9])").containsMatchIn(prose))
-            return "专名与 glossary 不一致，请使用术语表中的译名"
+            return name
     }
     return null
 }

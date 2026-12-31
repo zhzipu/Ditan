@@ -279,11 +279,17 @@ import kotlinx.coroutines.launch
 }
 @Composable fun NewChat(vm:Tavern,close:()->Unit) {
     val user=vm.settings.str("user")
-    val opts=vm.role.greetings(user)
+    GreetingPicker(vm.role.greetings(user),close,"当前记录会保留在历史对话中。") { index->
+        vm.lastFailure=""
+        vm.editRole(Screen.Chat){it.newChat(user,index)}
+    }
+}
+
+@Composable internal fun GreetingPicker(opts:List<String>,close:()->Unit,hint:String,start:(Int)->Unit) {
     var index by remember {mutableIntStateOf(0)}
     AlertDialog(onDismissRequest=close,title={Text(if(opts.size>1)"选择开场白" else "新建对话")},text={
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            Note("当前记录会保留在历史对话中。")
+            Note(hint)
             opts.forEachIndexed { i,g->
                 Row(Modifier.fillMaxWidth().clickable{index=i}.padding(vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
                     if(opts.size>1) RadioButton(i==index,{index=i})
@@ -291,7 +297,7 @@ import kotlinx.coroutines.launch
                 }
             }
         }
-    },confirmButton={TextButton({close();vm.lastFailure="";vm.editRole(Screen.Chat){it.newChat(user,index)}}){Text("开始")}},
+    },confirmButton={TextButton({close();start(index)}){Text("开始")}},
         dismissButton={TextButton(close){Text("取消")}})
 }
 

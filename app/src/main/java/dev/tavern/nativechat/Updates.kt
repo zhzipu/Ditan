@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -197,6 +198,18 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
     val links=LocalUriHandler.current
     var copied by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    var showLicense by remember { mutableStateOf(false) }
+    if(showLicense) {
+        val license=remember { context.assets.open("licenses/Ditan.txt").bufferedReader().use { it.readText() } }
+        AlertDialog(onDismissRequest={showLicense=false},title={Text("项目许可证")},
+            text={
+                SelectionContainer {
+                    Text(license,Modifier.verticalScroll(rememberScrollState()),style=MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton={TextButton({showLicense=false}){Text("返回")}})
+        return
+    }
     AlertDialog(onDismissRequest=close,title={Text("关于"+stringResource(R.string.app_name))},
         text={
             Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -215,6 +228,13 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
                     }
                 }
                 if(failed)Note("无法打开浏览器，请复制链接后访问。")
+                Surface(onClick={showLicense=true},color=MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Text("项目许可证",Modifier.weight(1f))
+                        Text("MITNC-1.1",color=Pine,style=MaterialTheme.typography.labelLarge)
+                        Icon(I.ChevronRight,null,tint=Muted)
+                    }
+                }
             }
         },
         dismissButton={TextButton({

@@ -55,7 +55,7 @@ internal class ChubLabels(private val cache:SharedPreferences,private val transl
                 }
             } catch(e:CancellationException){throw e}
             catch(_:Exception){failed=true}
-            finally { status=if(failed)"部分标签未能翻译，已保留原文。请检查模型设置或刷新重试。" else "" }
+            finally { status=if(failed)"部分标签未能翻译，已保留原文。请检查翻译设置或刷新重试。" else "" }
         }
     }
 
@@ -75,8 +75,8 @@ internal class ChubLabels(private val cache:SharedPreferences,private val transl
             tsundere=傲娇|tomboy=假小子|village=村庄|ocean=海洋|journey=旅程|dark=黑暗|villain=反派|hero=英雄
         """.trimIndent().split('|','\n').associate { it.substringBefore('=') to it.substringAfter('=') }
 
-        suspend fun request(settings:JSONObject,transport:OkHttpClient,tags:List<String>):String {
-            val config=JSONObject().put("url",settings.str("url")).put("model",settings.str("model"))
+        suspend fun request(settings:JSONObject,transport:OkHttpClient,tags:List<String>,model:String):String {
+            val config=JSONObject().put("url",settings.str("url")).put("model",model.ifBlank { settings.str("model") })
                 .put("api",CompletionApi.from(settings).id).put("stream",false).put("temperature",0).put("max_tokens",2048)
             val secret=settings.str("secret")
             val data=JSONObject()
