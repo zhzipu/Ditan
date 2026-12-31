@@ -1007,6 +1007,7 @@ class FlowTest {
         lateinit var appearance: Appearance
         val catalogRequests=mutableListOf<ChubQuery>()
         var accountVisible=false
+        var accountTitle="账号榜单"
         act.setContent { TavernTheme {
             appearance=LocalAppearance.current
             if(vm.screen==Screen.Chub) {
@@ -1031,7 +1032,8 @@ class FlowTest {
                                 finish(null,"站点暂不可用")
                                 return@LaunchedEffect
                             }
-                            val cards=listOf("灯塔守望者","星海旅人","森林来信").mapIndexed { i,name ->
+                            val first=if(accountVisible)accountTitle else "灯塔守望者"
+                            val cards=listOf(first,"星海旅人","森林来信").mapIndexed { i,name ->
                                 ChubEntry("sample/role$i",name,"一段从海边开始的旅程。",listOf("Ocean","Fantasy","Adventure"),likes="46",downloads="121",tokens="980")
                             }
                             finish(ChubResults(cards,query.page==1,query.sort.siteLabel,accountVisible),"")
@@ -1332,6 +1334,8 @@ class FlowTest {
         press("上一页",false)
         assertNotNull(findNode(act,"灯塔守望者"))
         assertEquals(listOf(1,2),catalogRequests.map { it.page })
+        press("下一页",false)
+        assertNotNull(findNode(act,"第 2 页"))
         press("登录",false)
         val decor=act.window.decorView as android.view.ViewGroup
         fun accountView()=decor.descendants.filterIsInstance<android.webkit.WebView>().single()
@@ -1368,12 +1372,32 @@ class FlowTest {
         press("完成",false)
         paint("chub-account")
         assertEquals(listOf(1,2,1),catalogRequests.map { it.page })
+        assertNotNull(findNode(act,"Chub · 跟随账号设置"))
+        assertNotNull(findNode(act,"账号榜单"))
+        assertNull(findNode(act,"灯塔守望者"))
+        press("下一页",false)
+        awaitBrowserRows()
+        assertEquals(listOf(1,2,1,2),catalogRequests.map { it.page })
+        assertNotNull(findNode(act,"账号榜单"))
         press("账号",false)
         assertEquals(Chub.origin,shadowOf(accountView()).lastLoadedUrl)
+        accountTitle="更新后的榜单"
+        press("完成",false)
+        awaitBrowserRows()
+        assertEquals(1,catalogRequests.last().page)
+        assertNotNull(findNode(act,"更新后的榜单"))
+        assertNull(findNode(act,"账号榜单"))
+        press("#海洋",false)
+        awaitBrowserRows()
+        press("账号",false)
         accountVisible=false
         press("完成",false)
         paint("chub-signed-out")
         assertNotNull(findNode(act,"登录"))
+        assertNotNull(findNode(act,"灯塔守望者"))
+        assertNull(findNode(act,"更新后的榜单"))
+        assertEquals(listOf("Ocean"),catalogRequests.last().tags.include)
+        press("清除条件",false)
         press("最新更新",false)
         paint("chub-error")
         assertNotNull(findNode(act,"站点暂不可用"))

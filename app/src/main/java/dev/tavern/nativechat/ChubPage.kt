@@ -63,7 +63,7 @@ internal fun ChubPage(vm:Tavern,
     var selected by remember { mutableStateOf<ChubEntry?>(null) }
     var linkedPath by remember { mutableStateOf<String?>(null) }
     // A short, screen-local history lets Back/Next return to the same ranking.
-    val pages=remember(search,sort,filters,tags) {
+    val pages=remember(search,sort,filters,tags,refresh) {
         object:LinkedHashMap<Int,ChubResults>(6,0.75f,true) {
             override fun removeEldestEntry(eldest:MutableMap.MutableEntry<Int,ChubResults>?)=size>5
         }
@@ -72,7 +72,9 @@ internal fun ChubPage(vm:Tavern,
     var error by remember(query,refresh) { mutableStateOf("") }
     if(accountPage) {
         ChubAccountPage(results?.accountVisible==true) {
-            pages.clear()
+            // Login, logout and preference edits can all change the result set.
+            page=1
+            previews.clear()
             refresh++
             accountPage=false
         }
@@ -122,7 +124,6 @@ internal fun ChubPage(vm:Tavern,
         } else {
             search=input
             page=1
-            pages.clear()
             refresh++
         }
     }
@@ -163,11 +164,16 @@ internal fun ChubPage(vm:Tavern,
     }
     CompositionLocalProvider(LocalChubLabels provides labels) {
         Column(Modifier.fillMaxSize()) {
-            Heading(vm,"角色卡浏览器",if(translating)"正在翻译名称和简介…" else "Chub · 公开角色",onBack=::back) {
+            val subtitle=when {
+                translating->"正在翻译名称和简介…"
+                results?.accountVisible==true->"Chub · 跟随账号设置"
+                else->"Chub · 公开角色"
+            }
+            Heading(vm,"角色卡浏览器",subtitle,onBack=::back) {
                 TextButton(onClick={focus.clearFocus();accountPage=true}) {
                     Text(if(results?.accountVisible==true)"账号" else "登录")
                 }
-                Action(I.Refresh,"刷新榜单"){ pages.clear();refresh++ }
+                Action(I.Refresh,"刷新榜单"){ refresh++ }
                 TranslationButton("翻译设置",active=options.enabled){focus.clearFocus();translationOpen=true}
             }
             OutlinedTextField(text,{text=it.take(512)},Modifier.fillMaxWidth().padding(horizontal=16.dp),
@@ -204,7 +210,11 @@ internal fun ChubPage(vm:Tavern,
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if(current==null && error.isEmpty()) {
                     key(query,refresh){reader(query){data,msg->
-                        if(data!=null)pages[query.page]=data
+                        if(data!=null) {
+                            // A session can expire while paging through the same ranking.
+                            if(pages.values.any { it.accountVisible!=data.accountVisible })pages.clear()
+                            pages[query.page]=data
+                        }
                         results=data
                         error=msg
                     }}

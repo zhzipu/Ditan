@@ -44,7 +44,7 @@ class ChubTest {
         val url=query.url.toHttpUrl()
         for((key,value) in mapOf("topics" to "Fantasy,Slice of Life","excludetopics" to "Horror",
             "min_tokens" to "300","max_tokens" to "4200","max_days_ago" to "30","page" to "2",
-            "search" to "甲 + B","nsfw" to "false","include_forks" to "false","namespace" to "characters"))
+            "search" to "甲 + B","include_forks" to "false","namespace" to "characters"))
             assertEquals(key,value,url.queryParameter(key))
         for(key in listOf("inclusive_or","require_example_dialogues","require_alternate_greetings","recommended_verified","require_lore","asc"))
             assertEquals(key,"true",url.queryParameter(key))
@@ -59,6 +59,21 @@ class ChubTest {
         val result=Chub.results(JSONObject("""{"topics":[" OC ","oc","","Fantasy"],"next":true}"""))
         assertEquals(listOf("OC","Fantasy"),result.topics)
         assertTrue(result.next)
+    }
+
+    @Test fun catalogUsesSiteVisibilityAcrossRankingsSearchAndTagDirectory() {
+        for(sort in ChubSort.entries)for(query in listOf(
+            ChubQuery(sort=sort),
+            ChubQuery("port &nsfw=true",sort,3,ChubFilters(lore=true),ChubTags().select("Fantasy")),
+            ChubQuery("fantasy",sort,2,tagDirectory=true)
+        )) {
+            val url=query.url.toHttpUrl()
+            assertEquals("chat.chub.ai",url.host)
+            assertEquals(query.search,url.queryParameter("search"))
+            assertFalse("nsfw" in url.queryParameterNames)
+            assertFalse("nsfw_only" in url.queryParameterNames)
+            assertEquals("false",url.queryParameter("nsfl"))
+        }
     }
 
     @Test fun accountAndCatalogShareOrigin() {
@@ -85,7 +100,6 @@ class ChubTest {
         assertEquals("雨 & 海+岸",query.queryParameter("search"))
         assertEquals("3",query.queryParameter("page"))
         assertEquals("star_count",query.queryParameter("sort"))
-        assertEquals("false",query.queryParameter("nsfw"))
         assertEquals("trending",ChubQuery().url.toHttpUrl().queryParameter("sort"))
     }
 

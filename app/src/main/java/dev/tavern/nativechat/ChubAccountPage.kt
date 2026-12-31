@@ -64,7 +64,10 @@ internal fun ChubAccountPage(accountVisible:Boolean,close:()->Unit) {
             }
         } else key(web) {
             Column(Modifier.padding(horizontal=16.dp,vertical=8.dp)) {
-                Note(hint.ifEmpty { "请在官网使用用户名或邮箱登录。完成后点右上角「完成」刷新角色库。" })
+                Note(hint.ifEmpty {
+                    if(accountVisible)"请在 Chub 账号设置中调整内容偏好。网站保存后，点「完成」刷新角色库。"
+                    else "请在官网使用用户名或邮箱登录。登录后点「完成」，角色库会跟随账号的内容设置。"
+                })
             }
             AndroidView(modifier=Modifier.fillMaxWidth().weight(1f),factory={
                 web.apply {

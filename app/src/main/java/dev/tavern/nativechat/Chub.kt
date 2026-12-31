@@ -56,7 +56,8 @@ internal data class ChubQuery(val search:String="",val sort:ChubSort=ChubSort.HO
         .addQueryParameter("namespace",if(tagDirectory)"tags" else "characters").addQueryParameter("first","20")
         .addQueryParameter("page",page.toString()).addQueryParameter("search",search.trim())
         .addQueryParameter("sort",sort.param).addQueryParameter("asc",filters.ascending.toString())
-        .addQueryParameter("nsfw","false").addQueryParameter("nsfw_only","false")
+        // Leave nsfw and nsfw_only to Chub's signed-in or guest defaults.
+        // NSFL is a separate filter and remains off.
         .addQueryParameter("nsfl","false").addQueryParameter("chub","true")
         .addQueryParameter("include_forks",filters.includeForks.toString()).addQueryParameter("min_tags","2")
         .addQueryParameter("min_tokens",filters.minTokens.toString())
