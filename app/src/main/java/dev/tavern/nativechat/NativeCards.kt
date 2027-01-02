@@ -6,7 +6,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.TextNode
@@ -106,23 +105,36 @@ internal object NativeCards {
                     text.indexOfLast{!it.isWhitespace()}+1),heading))
             }
             fun visit(parent:Element,style:SpanStyle) {
+                fun appendText(content:String) {
+                    if(content.isEmpty())return
+                    if(style!=defaultStyle)line.pushStyle(style)
+                    if(parent.normalName()=="x-网聊内容") {
+                        var cursor=0
+                        for(match in speaker.findAll(content)) {
+                            line.append(content.substring(cursor,match.range.first))
+                            line.pushStyle(SpanStyle(fontWeight=FontWeight.Bold))
+                            line.append(match.groupValues[1]+"  ")
+                            line.pop()
+                            cursor=match.range.last+1
+                        }
+                        line.append(content.substring(cursor))
+                    } else line.append(content)
+                    if(style!=defaultStyle)line.pop()
+                }
                 for(node in parent.childNodes()) {
                     if(count>220)return
                     if(node is TextNode) {
                         val content=node.wholeText.replace("\r","").replace(space,"\n\n")
-                        if(style!=defaultStyle)line.pushStyle(style)
-                        if(parent.normalName()=="x-网聊内容") {
-                            var cursor=0
-                            for(match in speaker.findAll(content)) {
-                                line.append(content.substring(cursor,match.range.first))
-                                line.pushStyle(SpanStyle(fontWeight=FontWeight.Bold))
-                                line.append(match.groupValues[1]+"  ")
-                                line.pop()
-                                cursor=match.range.last+1
+                        var offset=0
+                        if("![" in content && parent.closest("pre, code")==null) {
+                            for(pic in markdownPictures(content)) {
+                                appendText(content.substring(offset,pic.start))
+                                flush()
+                                add(pic.image)
+                                offset=pic.end
                             }
-                            line.append(content.substring(cursor))
-                        } else line.append(content)
-                        if(style!=defaultStyle)line.pop()
+                        }
+                        appendText(content.substring(offset))
                         continue
                     }
                     if(node !is Element)continue
@@ -161,10 +173,9 @@ internal object NativeCards {
                             else { line.append(node.text());flush() }
                         }
                         "img" -> {
-                            val url=node.attr("src").takeIf{it.length<=2048}?.toHttpUrlOrNull()
                             val alt=node.attr("alt").take(80)
-                            if(url!=null && url.isHttps && url.username.isEmpty() && url.password.isEmpty())
-                                add(CardBlock.Picture(url.toString(),url.host,alt.ifBlank{"插图"}))
+                            val image=chatPicture(node.attr("src"),alt)
+                            if(image!=null)add(image)
                             else if(alt.isNotEmpty()){line.append(alt);flush()}
                         }
                         "button" -> if(!node.hasAttr("disabled") && node.text().length in 1..180)add(CardBlock.Choice(node.text()))

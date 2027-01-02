@@ -20,6 +20,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -36,6 +38,57 @@ import java.util.*
         keyboardOptions=if(secret) androidx.compose.foundation.text.KeyboardOptions(keyboardType=KeyboardType.Password)
             else androidx.compose.foundation.text.KeyboardOptions.Default,
         visualTransformation=if(secret) PasswordVisualTransformation() else VisualTransformation.None)
+}
+
+@Composable
+internal fun SecondaryModelField(vm:Tavern,label:String,model:String,change:(String)->Unit) {
+    val scope=rememberCoroutineScope()
+    var models by remember { mutableStateOf(emptyList<String>()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var pick by remember { mutableStateOf(false) }
+    fun fetch() {
+        val first=models.isEmpty()
+        loading=true
+        error=""
+        scope.launch {
+            try {
+                models=vm.configuredModels()
+                if(first)pick=true
+            } catch(e:CancellationException) { throw e }
+            catch(e:Exception) {
+                error=(if(e is Model.ResponseError)e.message else null) ?: "获取失败，请检查已保存的接口和密钥，或手动填写模型名。"
+            } finally { loading=false }
+        }
+    }
+    Field("$label（留空跟随对话模型）",model,change=change)
+    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        OutlinedButton({if(models.isEmpty())fetch() else pick=true},enabled=!loading && !vm.busy) {
+            Text(if(models.isEmpty())"获取模型" else "选择模型")
+        }
+        TextButton({change("")},enabled=model.isNotEmpty()){Text("跟随对话模型")}
+    }
+    Note("使用已保存的接口和密钥。当前模型为 "+model.trim().ifBlank { vm.settings.str("model").ifBlank { "未设置" } })
+    if(!pick && loading)LinearProgressIndicator(Modifier.fillMaxWidth())
+    if(!pick && error.isNotEmpty())Note(error)
+    if(pick) {
+        var keyword by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest={pick=false},title={Text("选择$label")},text={
+            Column {
+                SearchField(keyword,"搜索模型"){keyword=it}
+                if(loading)LinearProgressIndicator(Modifier.fillMaxWidth())
+                if(error.isNotEmpty())Note(error)
+                val matches=models.filter { it.contains(keyword.trim(),true) }
+                if(matches.isEmpty())Note("没有匹配的模型")
+                LazyColumn(Modifier.heightIn(max=360.dp)) {
+                    items(matches) { id->
+                        Text(id,Modifier.fillMaxWidth().clickable { change(id);pick=false }.padding(12.dp))
+                    }
+                }
+            }
+        },confirmButton={TextButton(::fetch,enabled=!loading){Text("刷新")}},
+            dismissButton={TextButton({pick=false}){Text("关闭")}})
+    }
 }
 
 @Composable fun Form(vm:Tavern,title:String,save:()->Unit,actions:@Composable RowScope.()->Unit={},

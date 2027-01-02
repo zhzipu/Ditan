@@ -47,7 +47,9 @@ class ChatImagesTest {
         }
         try {
             val checks=async {
-                val sources=List(4){async { load(url,32) }}.awaitAll()
+                val direct=markdownPictures("![]($url)").single().image.url
+                val nested=markdownPictures("""![]\([$url]($url))""").single().image.url
+                val sources=listOf(direct,nested,url,url).map { async { load(it,32) } }.awaitAll()
                 assertEquals(1,sources.count { it==DataSource.NETWORK })
                 assertEquals(DataSource.MEMORY_CACHE,load("$url#next",32))
                 loader.memoryCache!!.clear()

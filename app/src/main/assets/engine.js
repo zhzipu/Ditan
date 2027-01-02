@@ -6,6 +6,19 @@ async function runTavern(input) {
     const warnings = new Set();
     const warn = text => warnings.add(String(text).slice(0, 180));
     const last = () => messages.length - 1;
+    const profileFields = {user, char:p.name, persona:input.persona??'', description:p.description??'',
+        personality:p.personality??'', scenario:p.scenario??''};
+    // Only project read-only profile fields. Never execute preset commands or edit stored text.
+    const messageText = m => {
+        if(m.role!=='user' || !m.content.includes('{{'))return m.content;
+        let length=m.content.length;
+        return m.content.replace(/{{[ \t]*(user|char|persona|description|personality|scenario)[ \t]*}}/gi,(raw,key)=>{
+            const value=profileFields[key.toLowerCase()];
+            length+=value.length-raw.length;
+            if(length>2000000)throw Error('代称展开后的消息过长');
+            return value;
+        });
+    };
     const macro = text => String(text ?? '')
         .replace(/{{(user|char|persona|description|personality|scenario|lastmessageid|lastmessage|lastusermessage|lastcharmessage|getvar::[^}]+)}}/gi, (_, k) => {
             const key = k.toLowerCase();
@@ -13,10 +26,12 @@ async function runTavern(input) {
             if (key.startsWith('getvar::')) return vars[k.slice(8)] ?? '';
             if (key==='lastusermessage' || key==='lastcharmessage') {
                 const role=key==='lastusermessage'?'user':'assistant';
-                for(let i=last();i>=0;i--)if(messages[i].role===role)return messages[i].content;
+                for(let i=last();i>=0;i--)if(messages[i].role===role)return messageText(messages[i]);
                 return '';
             }
-            return ({user, char:p.name, persona:input.persona??'',description:p.description??'',personality:p.personality??'',scenario:p.scenario??'', lastmessageid:last(), lastmessage:messages.at(-1)?.content ?? ''})[key];
+            if(key==='lastmessageid')return last();
+            if(key==='lastmessage')return messages.length?messageText(messages.at(-1)):'';
+            return profileFields[key];
         });
     const cc=input.cc||{}, mode=input.mode||'normal';
     const locals=Object.assign(Object.create(null), input.presetVars, vars);
@@ -225,7 +240,7 @@ async function runTavern(input) {
         const x=e.extensions||{}, depth=Math.min(1000,e.scanDepth??x.scan_depth??scanDepth);
         if(depth<=0)return -1;
         if(!historyByDepth.has(depth))historyByDepth.set(depth,messages.slice(-depth).reverse().map(m=>
-            (wi.includeNames===false?'':(m.role==='user'?user:p.name)+': ')+m.content).join('\n'));
+            (wi.includeNames===false?'':(m.role==='user'?user:p.name)+': ')+messageText(m)).join('\n'));
         let text=historyByDepth.get(depth);
         for(const [flag,value] of Object.entries(dataFields))if(e[flag] && value)text+='\n'+value;
         if(extra)text+='\n'+extra;
@@ -373,7 +388,7 @@ async function runTavern(input) {
     const start=input.compactCount||0;
     const from=cc.openai_max_context?start:Math.max(start,messages.length-limit);
     const project=(m,i)=>{
-        let content=dialogue(applyRegex(m.content,placement(m),'prompt',last()-i));
+        let content=dialogue(applyRegex(messageText(m),placement(m),'prompt',last()-i));
         const name=m.role==='user'?user:p.name;
         if(content && cc.names_behavior===2)content=name+': '+content;
         const row={role:m.role,content};
@@ -501,7 +516,7 @@ async function runTavern(input) {
     } else push('assistant',expand(cc.assistant_prefill),'prefill');
     const display = messages.map((m,i) => {
         const body = m.role==='assistant' && beforeEdit[i]===m.content ? input.bodies?.[i] : undefined;
-        return dialogue(applyRegex(body ?? m.content,placement(m),'display',last()-i));
+        return dialogue(applyRegex(body ?? messageText(m),placement(m),'display',last()-i));
     });
     const compressionRows=input.collectHistory && parts.some(p=>p.id==='chatHistory') ? projected : undefined;
     return JSON.stringify({messages,vars,prompt,historyIndices,pinnedIndices,recallIndices,trace,active,activeIds,activeKeys,automationIds,wiStarts,worldTokens:spent,worldBudget:budget,worldOverflow:overflow,display,compressionRows,notice:[...warnings,...notices].join('\n').slice(0,600)});

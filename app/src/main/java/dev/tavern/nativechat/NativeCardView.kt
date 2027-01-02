@@ -34,10 +34,11 @@ internal fun NativeCardMessage(session:CardSession,index:Int,fallback:String,mod
     key(session,index) {
         val cached=remember { session.cached(index) }
         val blocks by produceState(cached) {
-            if(cached==null)value=withContext(cardWorkers) { session.load(index) }
+            if(cached==null)value=withContext(cardWorkers) { session.load(index).orEmpty() }
         }
         val model=blocks
         if(model==null) MessageText(fallback,modifier)
+        else if(model.isEmpty()) ChatMessage(fallback,modifier)
         else Column(modifier,verticalArrangement=Arrangement.spacedBy(10.dp)) {
             CardContents(model,enabled,choose)
         }
@@ -157,12 +158,12 @@ private fun CardStatus(fields:Map<String,String>) {
 }
 
 @Composable
-private fun CardPicture(image:CardBlock.Picture) {
+internal fun CardPicture(image:CardBlock.Picture) {
     val context=LocalContext.current
     val request=remember(context,image.url){chatImageRequest(context,image.url)}
     var viewing by remember(image){mutableStateOf(false)}
     var failed by remember(image){mutableStateOf(false)}
-    AsyncImage(model=request,contentDescription=image.label,contentScale=ContentScale.Fit,
+    if(!failed) AsyncImage(model=request,contentDescription=image.label,contentScale=ContentScale.Fit,
         modifier=Modifier.fillMaxWidth().heightIn(min=84.dp,max=420.dp).clip(soft).background(Mist)
             .clickable(enabled=!failed){viewing=true},
         onError={failed=true},onSuccess={failed=false})

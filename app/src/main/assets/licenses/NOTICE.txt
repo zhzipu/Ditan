@@ -12,6 +12,9 @@ SillyTavern is the upstream compatibility reference for card and preset formats,
 prompt processing and World Info. This is an independent Android application.
 https://github.com/SillyTavern/SillyTavern
 
+The bundled Seraphina character card credits OtisAlejandro as its creator.
+The card and its artwork are separate from Ditan's original code.
+
 Third-party components retain their respective licenses.
 
 jsoup 1.22.2 (MIT) https://jsoup.org/ — see jsoup.txt

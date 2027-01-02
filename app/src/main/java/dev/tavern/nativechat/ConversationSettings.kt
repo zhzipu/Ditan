@@ -108,10 +108,14 @@ internal fun ConversationSettings(vm:Tavern,global:Boolean,close:()->Unit) {
                             val enabled=if(inheritCompression)defaults.optBoolean("enabled") else compress
                             if(global)Toggle("长对话压缩（实验性）",enabled){compress=it}
                             else Note("压缩会话已${if(enabled)"开启" else "关闭"}。可在输入框左侧的工具菜单中切换。")
+                            if(inheritCompression) {
+                                val model=defaults.str("model").trim().ifBlank { cfg.str("model").ifBlank { "未设置" } }
+                                Note("压缩模型 · $model\n关闭跟随后可为本会话单独选择模型。")
+                                Note(Compression.modes.getValue(Compression.mode(defaults))+
+                                    " · 默认阈值 ${defaults.optInt("threshold",Compression.threshold)} tokens，保留最近 ${defaults.optInt("keep",Compression.keep)} 条。")
+                            } else SecondaryModelField(vm,"压缩模型",form.model){form.model=it}
                             Note("开启后，较早消息和原摘要会发给压缩模型。每次自动压缩最多额外请求一次，可能产生费用。摘要可能遗漏细节，原消息始终保留。")
-                            if(inheritCompression)Note(Compression.modes.getValue(Compression.mode(defaults))+
-                                " · 默认阈值 ${defaults.optInt("threshold",Compression.threshold)} tokens，保留最近 ${defaults.optInt("keep",Compression.keep)} 条。")
-                            else CompressionFields(form)
+                            if(!inheritCompression)CompressionFields(form)
                         }
                     }
                 }

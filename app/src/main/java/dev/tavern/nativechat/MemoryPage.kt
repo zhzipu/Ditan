@@ -50,8 +50,7 @@ internal fun CompressionFields(form:CompressionForm) = with(form) {
     Field("可用上下文占用 · %",percent){percent=it}
     Note("达到任一阈值或开始裁剪时尝试压缩。占用比例仅适用于设有上下文长度的预设。")
     Field("摘要输出上限 · tokens",maxTokens){maxTokens=it}
-    Field("压缩模型 · 留空跟随主模型",model){model=it}
-    Note("压缩模型沿用当前接口和密钥。切换模式后，可在「会话记忆」中重建旧摘要。")
+    Note("切换模式后，可在「会话记忆」中重建旧摘要。")
     error?.let { Text(it,color=MaterialTheme.colorScheme.error) }
 }
 

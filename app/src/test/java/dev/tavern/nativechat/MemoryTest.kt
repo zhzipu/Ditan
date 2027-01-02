@@ -59,6 +59,32 @@ class MemoryTest {
         assertTrue(role.current().rows().getJSONObject(0).optBoolean("pinned"))
     }
 
+    @Test fun sessionModelAndFollowChatApplyToAutomaticAndManualCompression() {
+        append("白浪".repeat(150))
+        append("最近两条")
+        append("今天")
+        val prepared=JSONObject().put("compressionRows",chat.rows()).put("trimmed",1)
+        fun checkModel(expected:String) {
+            for(force in listOf(false,true)) {
+                val plan=checkNotNull(Compression.plan(cfg,role,prepared,force))
+                assertEquals(expected,plan.config.str("model"))
+            }
+        }
+        checkModel("cheap")
+        val form=CompressionForm(prefs)
+        form.model="  session  "
+        chat.put("compression",form.save(true))
+        checkModel("session")
+        assertEquals("main",cfg.str("model"))
+        form.model=""
+        chat.put("compression",form.save(true))
+        checkModel("main")
+        cfg.put("model","other")
+        checkModel("other")
+        chat.remove("compression")
+        checkModel("cheap")
+    }
+
     @Test fun contextTriggerAndMalformedSummary() {
         append("白浪".repeat(150))
         append("保留的消息")

@@ -130,7 +130,7 @@ import kotlinx.coroutines.launch
                             NativeCardMessage(cards,i,fallback,messageModifier,canSend) { choice ->
                                 vm.draft=if(vm.draft.isBlank()) choice else vm.draft+"\n"+choice
                             }
-                        } else MessageText(fallback,messageModifier)
+                        } else ChatMessage(fallback,messageModifier)
                         if(last && !mine && !streaming) {
                             val variants=row.list("versions")
                             val greetings=if(i==0)c.greetings(vm.settings.str("user")) else emptyList()

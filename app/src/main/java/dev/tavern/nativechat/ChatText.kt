@@ -1,6 +1,7 @@
 package dev.tavern.nativechat
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -21,6 +22,26 @@ import androidx.compose.ui.unit.sp
 @Composable
 internal fun chatText(source: String, accent: Color = Pine, dark: Boolean = LocalDark.current): AnnotatedString {
     return remember(source, accent, dark) { formatChatText(source, accent, dark) }
+}
+
+@Composable
+internal fun ChatMessage(source:String,modifier:Modifier) {
+    val pictures=remember(source){markdownPictures(source)}
+    if(pictures.isEmpty()) {
+        MessageText(source,modifier)
+        return
+    }
+    Column(modifier,verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        var offset=0
+        for(pic in pictures) {
+            val before=source.substring(offset,pic.start).trimEnd('\r','\n')
+            if(before.isNotBlank())MessageText(before.trimStart('\r','\n'))
+            CardPicture(pic.image)
+            offset=pic.end
+        }
+        val after=source.substring(offset).trimStart('\r','\n')
+        if(after.isNotBlank())MessageText(after)
+    }
 }
 
 @Composable

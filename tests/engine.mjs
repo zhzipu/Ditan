@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 const assets = new URL('../app/src/main/assets/',import.meta.url);
 const engine=readFileSync(new URL('engine.js',assets),'utf8');
-const card=JSON.parse(readFileSync(new URL('demo.json',assets)));
+const card=JSON.parse(readFileSync(new URL('../app/src/test/resources/nanzhi.json',import.meta.url)));
 const sample=()=>({profile:card,user:'风',system:'',limit:40,scanDepth:4,worldOn:true,scriptsOn:true,rulesOn:true,
     world:card.character_book.entries,rules:card.extensions.regex_scripts,scripts:structuredClone(card.extensions.tavern_helper.scripts),
     chat:{messages:[{role:'user',content:'灯塔'}],vars:{}}});
@@ -68,6 +68,35 @@ test('message hooks and macro substitution with async calls',async()=>{
     assert.equal((await run(x)).messages[0].content,'风灯塔');
     x.event='';
     assert.equal((await run(x)).messages[0].content,'灯塔');
+});
+test('user placeholders render in bubbles, history and world scans without changing the message',async()=>{
+    const x=sample();
+    const raw='{{USER}}{{char}} {{ Char }} {{persona}} {{description}} {{personality}} {{scenario}}';
+    x.profile={name:'南枝',description:'店主',personality:'亲切',scenario:'海边'};
+    x.persona='旅人';
+    x.world=[{keys:['风南枝'],comment:'相遇',content:'第一次见面'}];
+    x.wi={includeNames:false};
+    x.chat.messages=[{role:'assistant',content:'{{user}}'},{role:'user',content:raw}];
+    x.collectHistory=true;
+    for(const event of ['MESSAGE_SENT','','MESSAGE_EDITED']){
+        const r=await run({...x,event});
+        const rendered='风南枝 南枝 旅人 店主 亲切 海边';
+        assert.deepEqual(r.display,['{{user}}',rendered]);
+        assert.equal(r.prompt.at(-1).content,rendered);
+        assert.equal(r.compressionRows.at(-1).content,rendered);
+        assert.equal(r.messages.at(-1).content,raw);
+        assert.deepEqual(r.active,['相遇']);
+    }
+});
+test('user placeholders do not execute commands, expand recursively or treat names as replacements',async()=>{
+    const x=sample();
+    x.user='$&{{char}}';
+    const literal='{{unknown}} {{setvar::slot::abc}} {{random::a::b}}';
+    x.chat.messages[0].content='{{user}} '+literal;
+    const r=await run(x);
+    assert.equal(r.display[0],x.user+' '+literal);
+    assert.equal(r.prompt.at(-1).content,r.display[0]);
+    assert.deepEqual(r.vars,{});
 });
 test('failing scripts roll back, other scripts keep working',async()=>{
     const x=sample();

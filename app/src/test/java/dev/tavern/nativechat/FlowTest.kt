@@ -339,7 +339,7 @@ class FlowTest {
         assertFalse(Compression.enabled(vm.settings,vm.role.current()))
         vm.change(Screen.Chat) { db ->
             val cfg=db.getJSONObject("settings").put("model","test")
-            cfg.put("compression",JSONObject().put("enabled",true).put("threshold",512).put("keep",2))
+            cfg.put("compression",JSONObject().put("enabled",true).put("threshold",512).put("keep",2).put("model","summary-only"))
             val role=db.list("roles").first()
             val chat=role.current().put("note","手写记忆")
             val local=Presets.starter("独立").put("temperature",0.37)
@@ -349,19 +349,28 @@ class FlowTest {
             chat.rows().put(JSONObject().put("role","assistant").put("content","最新原句"))
         }
         settle()
-        vm.draft="今天的安排"
+        val draft="{{user}}问{{char}}今天的安排"
+        val rendered="旅人问Seraphina今天的安排"
+        vm.draft=draft
         vm.showPreview()
         settle()
+        assertEquals(draft,vm.draft)
+        assertTrue(vm.preview.list("prompt").any { it.str("content").contains(rendered) })
         assertTrue(requests.isEmpty())
         vm.back()
         vm.send()
         settle()
         assertEquals(vm.notice,2,requests.size)
+        assertEquals("summary-only",requests.first().str("model"))
+        assertEquals("test",requests.last().str("model"))
         assertTrue(requests.first().toString().contains("过滤后"))
         assertFalse(requests.first().toString().contains("私密内容"))
         assertFalse(requests.first().toString().contains("今天的安排"))
         assertEquals(0.37,requests.last().getDouble("temperature"),0.001)
         val actual=requests.last().toString()
+        assertTrue(actual.contains(rendered))
+        assertEquals(draft,vm.role.current().rows().getJSONObject(3).str("content"))
+        assertEquals(rendered,vm.output.getJSONArray("display").getString(3))
         for(text in listOf("最新原句","今天的安排","约定日出时见面","手写记忆"))assertTrue(text,actual.contains(text))
         assertFalse(actual.contains("很久以前"))
         assertTrue(vm.role.current().rows().getJSONObject(1).str("content").startsWith("私密内容"))
@@ -780,7 +789,7 @@ class FlowTest {
             assertEquals(403,actual.shouldInterceptRequest(view,frame)!!.statusCode)
             assertFalse(html.contains("<iframe"))
             for(blocked in listOf(request(url,false),request(url,true,"POST"),request(url+"?other"),
-                request("https://example.org/"),request("file:///android_asset/demo.json"),
+                request("https://example.org/"),request("file:///android_asset/Seraphina.png"),
                 request("data:text/html;charset=utf-8;base64,"))){
                 assertTrue(actual.shouldOverrideUrlLoading(view,blocked))
                 assertEquals(403,actual.shouldInterceptRequest(view,blocked)!!.statusCode)
@@ -817,7 +826,7 @@ class FlowTest {
         val updated=JSONObject(file.readText())
         assertEquals("fake-encrypted-value",updated.getJSONObject("settings").str("secret"))
         assertTrue(BundledPreset.isBuiltIn(Presets.active(updated.getJSONObject("settings"))!!))
-        val old=updated.list("roles").first().current()
+        val old=updated.list("roles").single().current()
         assertEquals("原来的开场白",old.rows().getJSONObject(0).str("content"))
         assertEquals(3,old.getJSONObject("vars").getInt("count"))
         ctl.pause().stop().destroy()
@@ -1000,6 +1009,19 @@ class FlowTest {
         }
         settle()
         assertTrue(vm.notice,vm.ready)
+        val demo=vm.roles.single()
+        assertEquals("Seraphina",demo.name())
+        assertEquals("OtisAlejandro",demo.profile().str("creator"))
+        assertEquals(4,demo.list("world").size)
+        assertTrue(demo.profile().str("description").isNotBlank())
+        val opening=demo.current().list("messages").single().str("content")
+        assertTrue(opening.startsWith("*You wake with a start"))
+        assertEquals(demo.greet("旅人"),opening)
+        val portrait=android.graphics.BitmapFactory.decodeFile(vm.avatar(demo.str("id")).path)
+        assertNotNull(portrait)
+        assertEquals(400,portrait.width)
+        assertEquals(600,portrait.height)
+        portrait.recycle()
         val themeSheet = mutableStateOf(false)
         assertTrue(vm.updates.automatic)
         vm.updates.setAuto(false) // Keep tests offline.
@@ -1046,7 +1068,7 @@ class FlowTest {
         paint("home")
         assertEquals(LibraryTab.RECENT,vm.tab)
         vm.tab=LibraryTab.ROLES
-        vm.search="灯塔"
+        vm.search="Seraphina"
         vm.libraryFilter=LibraryFilter.WORLD
         paint("home-search")
         vm.tab=LibraryTab.FAVORITES
@@ -1109,7 +1131,24 @@ class FlowTest {
         press("压缩")
         paint("compression",sheet=true)
         assertNotNull(findNode(act,"长对话压缩（实验性）",true))
-        press("取消")
+        val originalModel=vm.settings.str("model")
+        press("获取模型")
+        for(i in 0..100) {
+            main.idleFor(40,TimeUnit.MILLISECONDS)
+            if(findNode(act,"选择压缩模型",true)!=null)break
+            Thread.sleep(10)
+        }
+        press("test-model")
+        assertNotNull(findNode(act,"test-model",true))
+        press("跟随对话模型")
+        assertNull(findNode(act,"test-model",true))
+        press("选择模型")
+        press("test-model")
+        press("保存")
+        settle()
+        assertEquals("test-model",vm.settings.getJSONObject("compression").str("model"))
+        assertEquals(originalModel,vm.settings.str("model"))
+        assertEquals("translation-test",vm.chubTranslation.model)
         val banner=checkNotNull(findNode(act,"低价AI中转站，稳定，便宜，全面"))
         assertTrue(banner.config[SemanticsActions.OnClick].action?.invoke()==true)
         assertEquals("https://api.astrainy.com/sign-up?aff=ddWN",shadowOf(act).nextStartedActivity.dataString)
@@ -1504,10 +1543,10 @@ class FlowTest {
         assertFalse(vm.output.list("prompt").any{it.str("content").contains("文风测试")})
         vm.back()
         vm.notice=""
-        vm.draft="我想听听灯塔的故事"
+        vm.draft="Tell me about this forest."
         vm.showPreview()
         paint("preview")
-        assertEquals(vm.notice,"旧灯塔",vm.preview.getJSONArray("active").getString(0))
+        assertTrue(vm.notice,vm.preview.getJSONArray("active").toString().contains("eldoria"))
         vm.back()
         vm.send()
         paint("reply")
@@ -1515,12 +1554,12 @@ class FlowTest {
         vm.send(Generation.REGENERATE)
         settle()
         assertEquals(vm.notice,"回复3",vm.role.current().rows().getJSONObject(2).str("content"))
-        assertTrue(sentBody.contains("我想听听灯塔的故事"))
+        assertTrue(sentBody.contains("Tell me about this forest."))
         assertFalse(sentBody.contains("回复2"))
         vm.send(Generation.REGENERATE)
         settle()
         assertEquals("回复3",vm.role.current().rows().getJSONObject(2).str("content"))
-        assertTrue(sentBody.contains("我想听听灯塔的故事"))
+        assertTrue(sentBody.contains("Tell me about this forest."))
         assertFalse(sentBody.contains("回复2") || sentBody.contains("回复3"))
         assertTrue(vm.lastFailure.isNotEmpty())
         vm.notice=""
@@ -1569,7 +1608,11 @@ class FlowTest {
         paint("history")
         vm.screen=Screen.Plugins
         paint("plugins")
-        vm.editRole { it.list("scripts").first().put("enabled",true) }
+        val scriptFixture=Cards.parseRole(File("src/test/resources/nanzhi.json").readBytes())
+        vm.editRole {
+            it.put("scripts",scriptFixture.getJSONArray("scripts"))
+            it.list("scripts").first().put("enabled",true)
+        }
         settle()
         vm.runScript(0,"签到")
         settle()
@@ -1721,6 +1764,8 @@ class FlowTest {
         val backupFile=File(act.cacheDir,"backup.zip")
         val backupUri=Uri.fromFile(backupFile)
         val picture=fileAvatar.readBytes()
+        val demoAvatar=vm.avatar(demo.str("id"))
+        val demoPicture=demoAvatar.readBytes()
         vm.backupSelection=Part.entries.toSet()
         appearance.enableNativeCards(true)
         appearance.enableReadFromStart(false)
@@ -1730,6 +1775,7 @@ class FlowTest {
         vm.editRole { it.profile().put("name","临时修改") }
         settle()
         assertTrue(fileAvatar.delete())
+        assertTrue(demoAvatar.delete())
         appearance.choose(NightMode.LIGHT,Palette.AMBER)
         appearance.enableNativeCards(false)
         appearance.enableReadFromStart(true)
@@ -1737,7 +1783,7 @@ class FlowTest {
         settle()
         val inspected=requireNotNull(vm.pendingBackup){vm.notice}
         assertEquals(Part.entries.toSet(),inspected.parts)
-        assertEquals("1 张",inspected.summary(Part.AVATARS))
+        assertEquals("2 张",inspected.summary(Part.AVATARS))
         val rollback=File(act.cacheDir,"rollback").apply{mkdirs()}
         val sentinel=File(rollback,vm.role.str("id")).apply{writeText("previous")}
         assertThrows(java.io.IOException::class.java) {
@@ -1750,6 +1796,7 @@ class FlowTest {
         assertNull(vm.notice,vm.pendingBackup)
         assertEquals("望舒",vm.role.name())
         assertArrayEquals(picture,fileAvatar.readBytes())
+        assertArrayEquals(demoPicture,demoAvatar.readBytes())
         val rules=File(act.cacheDir,"rules.dat")
         rules.writeText("""[{"findRegex":"风铃","replaceString":"灯塔"}]""")
         vm.importFile(Uri.fromFile(rules),"auto")

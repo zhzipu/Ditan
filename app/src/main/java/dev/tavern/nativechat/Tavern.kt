@@ -202,7 +202,9 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
                 val stored=if (db.exists() || backup.exists())
                     JSONObject((if(db.exists()) db else backup).readText())
                 else {
-                    val demo = Cards.parse(app.assets.open("demo.json").use { it.readBytes() }, "旅人")
+                    val png=app.assets.open("Seraphina.png").use { it.readBytes() }
+                    val demo=Cards.parse(png,"旅人")
+                    picture(png,demo)
                     JSONObject().put("roles",JSONArray().put(demo)).put("settings",JSONObject()
                         .put("user","旅人").put("url","https://api.openai.com/v1").put("model","")
                         .put("system","以角色身份自然地继续对话。").put("stream",true))
@@ -547,6 +549,14 @@ class Tavern(private val app: Application,private val engine:Engine,private val 
             }
         }
         notice="已导出 ${ids.size} 段对话"
+    }
+
+    // Keep lists for saved settings separate from the model page's unsaved URL and key.
+    internal suspend fun configuredModels():List<String> {
+        val cfg=settings
+        return withContext(Dispatchers.IO) {
+            Model.readModels(Model.models(cfg.str("url"),Vault.decrypt(cfg.str("secret")),transport))
+        }
     }
 
     fun inspectModel(url:String,model:String,secret:String,clear:Boolean,listing:Boolean,api:CompletionApi=CompletionApi.from(settings))=task {

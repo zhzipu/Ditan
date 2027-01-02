@@ -45,6 +45,11 @@ val I = Icons.Rounded
 
 class MainActivity: ComponentActivity() {
     private val vm by viewModels<Tavern>()
+    override fun onStart() {
+        super.onStart()
+        vm.updates.check(startup=true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SingletonImageLoader.setSafe { context -> chatImageLoader(context) }
@@ -60,7 +65,6 @@ class MainActivity: ComponentActivity() {
 val LocalPickFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化文件选择器")}
 val LocalSaveFile=staticCompositionLocalOf<(String)->Unit>{error("未初始化导出")}
 @Composable fun Root(vm:Tavern) {
-    LaunchedEffect(vm){vm.updates.check(startup=true)}
     val appearance=LocalAppearance.current
     val openBackup=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){
         if(it!=null)vm.inspectBackup(it)

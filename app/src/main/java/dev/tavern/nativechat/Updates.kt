@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -29,6 +30,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 internal data class ReleaseInfo(val version:String, val notes:String, val url:String?, val bytes:Long) {
@@ -72,7 +76,12 @@ internal data class ReleaseInfo(val version:String, val notes:String, val url:St
     }
 }
 
-internal class UpdateChecker(context:Context,private val scope: CoroutineScope) {
+internal class UpdateChecker(context:Context,private val scope:CoroutineScope,
+    private val fetch:suspend ()->ReleaseInfo={
+        withContext(Dispatchers.IO) {
+            ReleaseInfo.fetch(Model.client.newBuilder().callTimeout(20,TimeUnit.SECONDS).build())
+        }
+    }) {
     private val prefs=context.getSharedPreferences("updates",Context.MODE_PRIVATE)
     var automatic by mutableStateOf(prefs.getBoolean("auto",true))
         private set
@@ -80,31 +89,47 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
         private set
     var result by mutableStateOf<ReleaseInfo?>(null)
     var error by mutableStateOf("")
+    var status by mutableStateOf("")
+        private set
+    // Only suppress rapid foreground transitions in the same activity's ViewModel.
+    // A new launch must never inherit yesterday's failed request or stale version.
+    private var lastSuccess:Long?=null
     private var manual=false
     fun setAuto(on:Boolean) {
+        if(automatic==on)return
         automatic=on
         prefs.edit { putBoolean("auto",on) }
+        if(on)lastSuccess=null
     }
     fun check(startup:Boolean=false) {
-        if (startup && !automatic) return
+        if(startup && (!automatic || result!=null || error.isNotEmpty()))return
         if (checking) { if(!startup)manual=true; return }
-        val now=System.currentTimeMillis()
-        if(startup && now-prefs.getLong("checked",0) in 0 until TimeUnit.DAYS.toMillis(1))return
+        val previous=lastSuccess
+        if(startup && previous!=null && SystemClock.elapsedRealtime()-previous in 0 until TimeUnit.MINUTES.toMillis(5))return
         manual=!startup
-        prefs.edit { putLong("checked",now) }
         checking=true
         result=null
         error=""
+        val kind=if(startup)"自动检查" else "手动检查"
+        status=if(startup)"正在自动检查更新…" else "正在检查更新…"
+        fun report(message:String) {
+            val time=SimpleDateFormat("MM-dd HH:mm",Locale.getDefault()).format(Date())
+            status="$time · $kind · $message"
+        }
         scope.launch {
             try {
-                val release=withContext(Dispatchers.IO) {
-                    ReleaseInfo.fetch(Model.client.newBuilder().callTimeout(20,TimeUnit.SECONDS).build())
-                }
-                if(manual || (automatic && release.newerThan(BuildConfig.VERSION_NAME))) result=release
+                val release=fetch()
+                val newer=release.newerThan(BuildConfig.VERSION_NAME)
+                lastSuccess=SystemClock.elapsedRealtime()
+                report(if(newer)"发现新版本 ${release.version}" else "已是最新版本")
+                if(manual || (automatic && newer))result=release
             } catch (e:CancellationException) { throw e }
             catch(e:Exception) {
-                if(manual) error=if(e is IllegalStateException) e.message.orEmpty().ifBlank{"版本信息异常"}
+                lastSuccess=null
+                val message=if(e is IllegalStateException) e.message.orEmpty().ifBlank{"版本信息异常"}
                     else "无法获取 GitHub 正式版信息，请检查网络后重试"
+                report("失败，$message")
+                if(manual)error=message
             } finally { checking=false }
         }
     }
@@ -179,7 +204,11 @@ internal class UpdateChecker(context:Context,private val scope: CoroutineScope) 
                     Text("版本 "+BuildConfig.VERSION_NAME,Modifier.weight(1f).padding(start=10.dp),fontSize=14.sp)
                     TextButton({updates.check()},enabled=!updates.checking){Text(if(updates.checking)"检查中…" else "检查更新")}
                 }
-                Toggle("启动时检查更新",updates.automatic,change=updates::setAuto)
+                Toggle("启动时检查更新",updates.automatic) { enabled->
+                    updates.setAuto(enabled)
+                    if(enabled)updates.check(startup=true)
+                }
+                if(updates.status.isNotEmpty())Note(updates.status)
             }
             HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
             Surface(onClick={about=true},color=Panel) {
